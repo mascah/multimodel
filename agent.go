@@ -14,10 +14,10 @@ import (
 )
 
 // An agent is a named conversation with one harness. Everything about it is
-// in $GRAFT_STATE/agents/<name>/, which only its owner can read: agent.json,
+// in $MULTIMODEL_STATE/agents/<name>/, which only its owner can read: agent.json,
 // and per turn n its n.prompt, n.out, n.err, n.schema when one was given and,
 // for Codex, n.last. Each turn is one process of the harness, started in a
-// session of its own so it outlives a killed graft, with its prompt on its
+// session of its own so it outlives a killed multimodel, with its prompt on its
 // standard input. The agent is working while that process runs; what the
 // turn left is read from its files, so a turn nobody waited for is read the
 // same as one somebody did.
@@ -63,7 +63,7 @@ func load(name string) *agent {
 	return a
 }
 
-// One graft at a time decides an agent's next turn or settles its last, so
+// One multimodel at a time decides an agent's next turn or settles its last, so
 // two asks of one name never share a turn. Unlocking twice is harmless.
 func lock(name string) func() {
 	f, err := os.OpenFile(dirOf(name)+"/lock", os.O_CREATE|os.O_RDWR, 0o600)
@@ -109,7 +109,7 @@ func (a *agent) settle(name string) {
 const agyNudge = "The shell command you tried is not available: this session is read-only and unattended, and a command outside its list ends your turn. Go on without it. Read and search with your file tools, or with only these commands: git diff, git log, git show, git status, git blame, ls, cat, head, tail, wc, rg, grep. Then give your whole answer to the request before this message."
 
 // The result of one turn, without writing to standard output or error so
-// concurrent callers (such as graft panel) can format results cleanly.
+// concurrent callers (such as multimodel panel) can format results cleanly.
 type turnResult struct {
 	Code   int    // 0 answered, 1 failed to start, 3 no answer, 124 timed out
 	Turn   int    // the turn number reported
@@ -168,7 +168,7 @@ func (a *agent) nudgeIfDenied(name string, turn int, deadline time.Time, onNudge
 }
 
 // One turn: the prompt written beside the agent, its process started and
-// recorded before graft waits for it. A wait that times out leaves the turn
+// recorded before multimodel waits for it. A wait that times out leaves the turn
 // running. 0 is an answer, 3 none, 1 a harness that did not start, 124 a
 // turn still running.
 func (a *agent) run(name, text, schema string, deadline time.Time, unlock func()) turnResult {
@@ -205,7 +205,7 @@ func (a *agent) run(name, text, schema string, deadline time.Time, unlock func()
 		}
 		select {
 		case <-late:
-			return turnResult{Code: 124, Turn: turn, Err: fmt.Sprintf("%s is still working; graft wait %s", name, name)}
+			return turnResult{Code: 124, Turn: turn, Err: fmt.Sprintf("%s is still working; multimodel wait %s", name, name)}
 		case err = <-done:
 		}
 		// A Claude session is made by its first turn: a first turn killed
@@ -226,7 +226,7 @@ func (a *agent) run(name, text, schema string, deadline time.Time, unlock func()
 	if cur := stored(name); cur != nil && cur.Turn == turn && cur.PID == a.PID {
 		a.settle(name)
 	} else if cur != nil {
-		*a = *cur // settled, or asked again, by another graft meanwhile
+		*a = *cur // settled, or asked again, by another multimodel meanwhile
 	}
 	unlock()
 	if _, ok := answer(a.Harness, p); ok {
@@ -257,7 +257,7 @@ func (a *agent) command(name, p, schema string, resume bool) (*exec.Cmd, error) 
 	}
 	c.Stdin, c.Stdout, c.Stderr = in, o, e
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	c.Env = append(os.Environ(), "GRAFT_AGENT="+name)
+	c.Env = append(os.Environ(), "MULTIMODEL_AGENT="+name)
 	if a.Harness == "agy" && a.Access != "write" {
 		// agy's sandbox cannot read files in $HOME included from ~/.gitconfig.
 		c.Env = append(c.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
@@ -284,14 +284,14 @@ func (a *agent) outcome(name string, n int) turnResult {
 	return turnResult{Code: 3, Turn: n, Schema: hasSchema, Err: msg}
 }
 
-// Prints a turn result and returns graft's exit status.
+// Prints a turn result and returns multimodel's exit status.
 func printResult(r turnResult) int {
 	if r.Code == 0 {
 		fmt.Println(r.Answer)
 		return 0
 	}
 	if r.Err != "" {
-		fmt.Fprintf(os.Stderr, "graft: %s\n", r.Err)
+		fmt.Fprintf(os.Stderr, "multimodel: %s\n", r.Err)
 	}
 	return r.Code
 }
@@ -321,7 +321,7 @@ func parse(s string) map[string]any {
 
 func must(err error) {
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "graft:", err)
+		fmt.Fprintln(os.Stderr, "multimodel:", err)
 		os.Exit(1)
 	}
 }

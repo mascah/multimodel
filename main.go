@@ -1,5 +1,5 @@
-// graft runs one turn of a coding agent, headless, whatever its harness:
-// Claude Code, Codex or Antigravity. It knows nothing of who calls it.
+// multimodel runs coding agents headless across Claude Code, Codex and
+// Antigravity, individually or as a parallel panel with optional peer critique.
 package main
 
 import (
@@ -19,42 +19,44 @@ import (
 	"time"
 )
 
-const usage = `graft: one turn of a coding agent, headless, whatever its harness.
+const usage = `multimodel: run coding agents headless across Claude Code, Codex and Antigravity.
 
-  graft ask <role|harness> [--name N] [--dir D] [--access read|write] [--model M] [--effort E]
-            [--add-dir D]... [--schema F] [--timeout T] [-- harness flags]
+  multimodel ask <role|harness> [--name N] [--dir D] [--access read|write] [--model M] [--effort E]
+                 [--add-dir D]... [--schema F] [--timeout T] [-- harness flags]
         The prompt on standard input, the answer on standard output. --name
         continues that agent's conversation, or makes it; without it a new
         agent is made and named on standard error. --schema is a JSON Schema
         file the answer must fit. All else is fixed when the agent is made.
-  graft panel <target>[,<target>...] [--name N] [--dir D] [--access read|write]
-              [--add-dir D]... [--schema F] [--timeout T] [--out-dir D] [--json]
+  multimodel panel <target>[,<target>...] [--name N] [--dir D] [--access read|write]
+                   [--add-dir D]... [--schema F] [--timeout T] [--out-dir D] [--json]
+                   [--cross] [--cross-prompt F]
         Run one prompt on standard input across several roles or harnesses in
-        parallel, each as agent <name>-<slot>. Partial answers are still
-        reported when a reviewer fails or times out.
-  graft wait <name> [--timeout T]   wait for its running turn, then print its answer
-  graft read <name>                 print its latest answer
-  graft status [--json] [<name>]    working, idle or none; with no name, every agent
-  graft stop <name>                 end its running turn
-  graft prune [--older-than 7d] [--all]  remove idle agents older than duration
-  graft roles                       the roles in effect, and the harnesses installed
+        parallel, each as agent <name>-<slot>. With --cross, run a second round
+        where each panelist critiques and revises after seeing anonymized peer
+        answers. Partial answers are still reported on failure or timeout.
+  multimodel wait <name> [--timeout T]   wait for its running turn, then print its answer
+  multimodel read <name>                 print its latest answer
+  multimodel status [--json] [<name>]    working, idle or none; with no name, every agent
+  multimodel stop <name>                 end its running turn
+  multimodel prune [--older-than 7d] [--all]  remove idle agents older than duration
+  multimodel roles                       the roles in effect, and the harnesses installed
 
-A role is a line of ~/.config/graft/roles (or $GRAFT_ROLES):
+A role is a line of ~/.config/multimodel/roles (or $MULTIMODEL_ROLES):
   <role> <harness> [model=M] [effort=E] [access=read|write]
 Without the file, reviewer is codex and arbiter is agy. Harnesses: claude, codex, agy.
-Agents are kept under ~/.local/state/graft (or $GRAFT_STATE).
+Agents are kept under ~/.local/state/multimodel (or $MULTIMODEL_STATE).
 
 Exit: 0 answered, 1 failed, 2 usage, 3 no answer (or partial panel),
 4 the agent is still working, 124 timed out waiting (the turn goes on).
 `
 
 var state = func() string {
-	s := os.Getenv("GRAFT_STATE")
+	s := os.Getenv("MULTIMODEL_STATE")
 	if s == "" {
 		if s = os.Getenv("XDG_STATE_HOME"); s == "" {
 			s = os.Getenv("HOME") + "/.local/state"
 		}
-		s += "/graft"
+		s += "/multimodel"
 	}
 	s, _ = filepath.Abs(s)
 	return s
@@ -78,21 +80,21 @@ func main() {
 }
 
 func bad(format string, a ...any) int {
-	fmt.Fprintf(os.Stderr, "graft: "+format+"\n", a...)
+	fmt.Fprintf(os.Stderr, "multimodel: "+format+"\n", a...)
 	return 2
 }
 
 type role struct{ Harness, Model, Effort, Access string }
 
 func rolesFile() string {
-	if f := os.Getenv("GRAFT_ROLES"); f != "" {
+	if f := os.Getenv("MULTIMODEL_ROLES"); f != "" {
 		return f
 	}
 	c := os.Getenv("XDG_CONFIG_HOME")
 	if c == "" {
 		c = os.Getenv("HOME") + "/.config"
 	}
-	return c + "/graft/roles"
+	return c + "/multimodel/roles"
 }
 
 // The roles in effect: the two built in, then the file's, a role a line.
@@ -153,7 +155,7 @@ func checkTaken(a *agent, target, name, dirFlag, accessFlag, modelFlag, effortFl
 	d, _ := filepath.Abs(dirFlag)
 	switch {
 	case a.running():
-		return 4, fmt.Sprintf("%s is still working; graft wait %s", name, name)
+		return 4, fmt.Sprintf("%s is still working; multimodel wait %s", name, name)
 	case target != who:
 		return 2, fmt.Sprintf("%s is a %s agent: ask it as %s, or use another name", name, who, who)
 	case dirFlag != "" && d != a.Dir, accessFlag != "" && accessFlag != a.Access, modelFlag != "" && modelFlag != a.Model, effortFlag != "" && effortFlag != a.Effort, len(addDirs)+len(rest) > 0:
@@ -189,7 +191,7 @@ func resolveNewAgent(target string, rs map[string]role, accessFlag, modelFlag, e
 				continue
 			}
 			if _, carried := codexValue[f]; strings.HasPrefix(f, "-") && !carried && !codexSwitch[f] {
-				fmt.Fprintf(os.Stderr, "graft: codex exec resume takes no %s: it holds for the first turn only\n", f)
+				fmt.Fprintf(os.Stderr, "multimodel: codex exec resume takes no %s: it holds for the first turn only\n", f)
 			}
 			split = append(split, f)
 		}
@@ -223,7 +225,7 @@ func ask(args []string) int {
 		b := make([]byte, 3)
 		rand.Read(b)
 		*name = fmt.Sprintf("%s-%x", args[0], b)
-		fmt.Fprintln(os.Stderr, "graft: agent", *name)
+		fmt.Fprintln(os.Stderr, "multimodel: agent", *name)
 	}
 	if !nameOK.MatchString(*name) {
 		return bad("ask: a name is letters, digits, dots, dashes and underscores, not %q", *name)
@@ -241,7 +243,7 @@ func ask(args []string) int {
 	taken := func(a *agent) int {
 		code, msg := checkTaken(a, args[0], *name, *dir, *access, *model, *effort, addDirs, rest)
 		if code == 4 {
-			fmt.Fprintf(os.Stderr, "graft: %s\n", msg)
+			fmt.Fprintf(os.Stderr, "multimodel: %s\n", msg)
 		} else if code != 0 {
 			return bad("ask: %s", msg)
 		}
@@ -271,7 +273,7 @@ func ask(args []string) int {
 		}
 	}
 	if _, err := exec.LookPath(a.Harness); err != nil {
-		fmt.Fprintf(os.Stderr, "graft: %s is not installed (not on PATH)\n", a.Harness)
+		fmt.Fprintf(os.Stderr, "multimodel: %s is not installed (not on PATH)\n", a.Harness)
 		return 1
 	}
 	text, err := io.ReadAll(os.Stdin)
@@ -292,19 +294,19 @@ func ask(args []string) int {
 		a = cur
 	}
 	res := a.turn(*name, string(text), *schema, *timeout, unlock, func() {
-		fmt.Fprintf(os.Stderr, "graft: %s stopped at a command it may not run; asking it once to go on without\n", *name)
+		fmt.Fprintf(os.Stderr, "multimodel: %s stopped at a command it may not run; asking it once to go on without\n", *name)
 	})
 	return printResult(res)
 }
 
-// The agent a command names, or graft's exit status when there is none.
+// The agent a command names, or multimodel's exit status when there is none.
 func named(cmd string, args []string) (string, *agent, int) {
 	if len(args) == 0 || !nameOK.MatchString(args[0]) {
 		return "", nil, bad("%s: name an agent", cmd)
 	}
 	a := load(args[0])
 	if a == nil {
-		fmt.Fprintf(os.Stderr, "graft: no agent %s under %s\n", args[0], state)
+		fmt.Fprintf(os.Stderr, "multimodel: no agent %s under %s\n", args[0], state)
 		return "", nil, 1
 	}
 	return args[0], a, 0
@@ -330,7 +332,7 @@ func wait(args []string) int {
 		if !deadline.IsZero() {
 			left := time.Until(deadline)
 			if left <= 0 {
-				fmt.Fprintf(os.Stderr, "graft: %s is still working after %s\n", name, *timeout)
+				fmt.Fprintf(os.Stderr, "multimodel: %s is still working after %s\n", name, *timeout)
 				return 124
 			}
 			nap = min(nap, left)
@@ -343,7 +345,7 @@ func wait(args []string) int {
 	res := a.outcome(name, turn)
 	if res.Code == 3 {
 		if nudged, ok := a.nudgeIfDenied(name, turn, deadline, func() {
-			fmt.Fprintf(os.Stderr, "graft: %s stopped at a command it may not run; asking it once to go on without\n", name)
+			fmt.Fprintf(os.Stderr, "multimodel: %s stopped at a command it may not run; asking it once to go on without\n", name)
 		}); ok {
 			if nudged.Code == 0 || nudged.Code == 3 {
 				res = a.outcome(name, nudged.Turn)
@@ -361,10 +363,10 @@ func read(args []string) int {
 	case a == nil:
 		return code
 	case a.running():
-		fmt.Fprintf(os.Stderr, "graft: %s is still working; graft wait %s\n", name, name)
+		fmt.Fprintf(os.Stderr, "multimodel: %s is still working; multimodel wait %s\n", name, name)
 		return 4
 	case a.Turn == 0:
-		fmt.Fprintf(os.Stderr, "graft: %s has had no turn\n", name)
+		fmt.Fprintf(os.Stderr, "multimodel: %s has had no turn\n", name)
 		return 3
 	}
 	return a.report(name, a.Turn)
@@ -386,7 +388,7 @@ func stop(args []string) int {
 		}
 	}
 	if a.running() {
-		fmt.Fprintf(os.Stderr, "graft: %s did not stop (pid %d)\n", name, a.PID)
+		fmt.Fprintf(os.Stderr, "multimodel: %s did not stop (pid %d)\n", name, a.PID)
 		return 1
 	}
 	load(name) // settles it

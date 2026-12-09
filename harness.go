@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// What graft knows of each harness: its flags for an agent, the arguments of
+// What multimodel knows of each harness: its flags for an agent, the arguments of
 // one turn, and where a turn leaves its session and its answer. Each was
 // checked against the CLI itself; the README says what was seen.
 var harnesses = []string{"claude", "codex", "agy"}

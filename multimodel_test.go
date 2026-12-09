@@ -27,7 +27,7 @@ case $h in
 claude)
   so=; case "$*" in *--json-schema*) [ -z "$FAKE_NOSTRUCT" ] && so=',"structured_output":{"a":9007199254740993}';; esac
   if [ -n "$FAKE_SILENT" ] || [ "$FAKE_FAIL_HARNESS" = "claude" ]; then echo '{"type":"result","is_error":true,"result":"usage limit reached"}'
-  else echo '{"type":"system"}'; echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"claude heard $p\"$so}"; echo '{"type":"system","subtype":"task_notification"}'; fi ;;
+  else echo '{"type":"system"}'; printf '{"type":"result","is_error":false,"result":"claude heard %s"%s}\n' "$(printf '%s' "$p" | tr '\n' ' ')" "$so"; echo '{"type":"system","subtype":"task_notification"}'; fi ;;
 agy)
   if [ -n "$FAKE_SILENT" ] || [ "$FAKE_FAIL_HARNESS" = "agy" ]; then echo '{"conversation_id":"c-1","status":"ERROR","response":""}'
   elif [ -n "$FAKE_DENY" ] && ! grep -q conversation "$FAKE_LOG.deny" 2>/dev/null; then echo conversation > "$FAKE_LOG.deny"; echo '{"conversation_id":"c-1","status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]}'
@@ -36,22 +36,22 @@ agy)
   elif [ -n "$FAKE_PROSE" ]; then echo '{"conversation_id":"c-1","status":"SUCCESS","response":"Prose first. {\"a\":1}","structured_output":{"a":1}}'
   else
     so=; case "$*" in *--json-schema*) so=',"structured_output":{"a":2}';; esac
-    echo "{\"conversation_id\":\"c-1\",\"status\":\"SUCCESS\",\"response\":\"agy heard $p\"$so}"
+    printf '{"conversation_id":"c-1","status":"SUCCESS","response":"agy heard %s"%s}\n' "$(printf '%s' "$p" | tr '\n' ' ')" "$so"
   fi ;;
 codex)
   out=; prev=; for a in "$@"; do [ "$prev" = "-o" ] && out=$a; prev=$a; done
   echo '{"type":"thread.started","thread_id":"t-1"}'
   if [ -n "$FAKE_SILENT" ] || [ "$FAKE_FAIL_HARNESS" = "codex" ]; then echo '{"type":"turn.failed","error":{"message":"usage limit reached"}}'
   else
-    case "$*" in *--output-schema*) printf '{"a":3}' > "$out";; *) printf 'codex heard %s' "$p" > "$out";; esac
+    case "$*" in *--output-schema*) printf '{"a":3}' > "$out";; *) printf 'codex heard %s' "$(printf '%s' "$p" | tr '\n' ' ')" > "$out";; esac
     echo '{"type":"turn.completed"}'
   fi ;;
 esac
 `
 
 func TestMain(m *testing.M) {
-	d, _ := os.MkdirTemp("", "graft-test")
-	bin = d + "/graft"
+	d, _ := os.MkdirTemp("", "multimodel-test")
+	bin = d + "/multimodel"
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		panic(string(out))
 	}
@@ -72,12 +72,12 @@ type sc struct {
 
 func scene(t *testing.T) *sc {
 	d := t.TempDir()
-	return &sc{t, d, []string{"GRAFT_STATE=" + d + "/state", "GRAFT_ROLES=" + d + "/roles", "FAKE_LOG=" + d + "/log"}}
+	return &sc{t, d, []string{"MULTIMODEL_STATE=" + d + "/state", "MULTIMODEL_ROLES=" + d + "/roles", "FAKE_LOG=" + d + "/log"}}
 }
 
-// Runs graft with the prompt on its standard input: its output, what it said
+// Runs multimodel with the prompt on its standard input: its output, what it said
 // on standard error, and its exit status.
-func (s *sc) graft(prompt string, args ...string) (string, string, int) {
+func (s *sc) run(prompt string, args ...string) (string, string, int) {
 	c := exec.Command(bin, args...)
 	c.Dir = s.dir
 	c.Env = append(os.Environ(), s.env...)
@@ -129,21 +129,21 @@ func TestTurns(t *testing.T) {
 	} {
 		t.Run(h, func(t *testing.T) {
 			s := scene(t)
-			out, _, code := s.graft("one", "ask", h, "--name", "a")
+			out, _, code := s.run("one", "ask", h, "--name", "a")
 			s.want("the first turn answers with what the harness said", code == 0 && out == h+" heard one")
 			s.want("with read access, the harness's own flags, and no session to resume", has(s.call(0), w.first...) && !has(s.call(0), "resume") && !has(s.call(0), "--conversation"))
-			out, _, code = s.graft("two", "ask", h, "--name", "a")
+			out, _, code = s.run("two", "ask", h, "--name", "a")
 			s.want("the second turn resumes the first's session, its access kept", code == 0 && out == h+" heard two" && has(s.call(1), w.again...))
 			s.want("each prompt is kept beside the agent", cat(s.dir+"/state/agents/a/2.prompt") == "two")
-			out, _, code = s.graft("", "read", "a")
+			out, _, code = s.run("", "read", "a")
 			s.want("read prints the latest answer again", code == 0 && out == h+" heard two")
-			out, _, _ = s.graft("", "status", "a")
+			out, _, _ = s.run("", "status", "a")
 			s.want("and the agent is idle", out == "idle")
 
-			_, errb, code := s.graft("x", "ask", h, "--name", "quiet")
+			_, errb, code := s.run("x", "ask", h, "--name", "quiet")
 			s.want("a made-up control", code == 0 && errb == "")
 			s.env = append(s.env, "FAKE_SILENT=1")
-			_, errb, code = s.graft("x", "ask", h, "--name", "quiet")
+			_, errb, code = s.run("x", "ask", h, "--name", "quiet")
 			s.want("a turn that ends with no answer exits 3 and says what the harness said", code == 3 && has(errb, "ended with no answer") && (h == "agy" || has(errb, "usage limit reached")))
 			st, _ := os.Stat(s.dir + "/state/agents/a")
 			s.want("and only its owner can read what an agent keeps", st.Mode().Perm() == 0o700)
@@ -153,108 +153,108 @@ func TestTurns(t *testing.T) {
 
 func TestRolesAndFlags(t *testing.T) {
 	s := scene(t)
-	out, _, code := s.graft("x", "ask", "reviewer", "--name", "r")
+	out, _, code := s.run("x", "ask", "reviewer", "--name", "r")
 	s.want("with no roles file the reviewer is codex", code == 0 && has(out, "codex heard"))
-	_, errb, _ := s.graft("x", "ask", "arbiter")
-	s.want("the arbiter is agy, and an unnamed agent is named on standard error", has(s.call(1), "agy ") && has(errb, "graft: agent arbiter-"))
+	_, errb, _ := s.run("x", "ask", "arbiter")
+	s.want("the arbiter is agy, and an unnamed agent is named on standard error", has(s.call(1), "agy ") && has(errb, "multimodel: agent arbiter-"))
 
 	os.WriteFile(s.dir+"/roles", []byte("# mine\nreviewer agy model=g4 effort=high\nbuilder codex access=write # writes\n"), 0o644)
-	s.graft("x", "ask", "reviewer", "--name", "r2")
+	s.run("x", "ask", "reviewer", "--name", "r2")
 	s.want("the file's line replaces the built-in role, with its model and effort", has(s.call(2), "agy --output-format json --mode plan --sandbox --settings {", "} --model g4 --effort high"))
-	s.graft("x", "ask", "builder", "--name", "b", "--add-dir", "/tmp/a", "--add-dir", "/tmp/b", "--effort", "low", "--", "-c", "x=1")
+	s.run("x", "ask", "builder", "--name", "b", "--add-dir", "/tmp/a", "--add-dir", "/tmp/b", "--effort", "low", "--", "-c", "x=1")
 	s.want("write access, a flag's override, added folders and the harness's own flags reach the first turn",
 		has(s.call(3), `codex exec -s workspace-write --skip-git-repo-check -c model_reasoning_effort="low" --add-dir /tmp/a --add-dir /tmp/b -c x=1 --json`))
-	s.graft("y", "ask", "builder", "--name", "b")
+	s.run("y", "ask", "builder", "--name", "b")
 	s.want("and a resume, where Codex takes them as config",
 		has(s.call(4), `resume t-1 -c sandbox_mode="workspace-write"`, `-c model_reasoning_effort="low"`, "-c x=1", `writable_roots=["/tmp/a","/tmp/b"]`) && !has(s.call(4), "--add-dir"))
-	s.graft("x", "ask", "claude", "--name", "w", "--access", "write", "--model", "opus")
+	s.run("x", "ask", "claude", "--name", "w", "--access", "write", "--model", "opus")
 	s.want("a harness is named directly, Claude writing in auto mode", has(s.call(5), "--permission-mode auto --model opus") && !has(s.call(5), "--tools"))
 
 	schema := s.dir + "/s.json"
 	os.WriteFile(schema, []byte(`{"type":"object"}`), 0o644)
-	out, _, _ = s.graft("x", "ask", "claude", "--name", "sc", "--schema", "s.json")
+	out, _, _ = s.run("x", "ask", "claude", "--name", "sc", "--schema", "s.json")
 	s.want("a schema turn answers with the object alone, its numbers as the harness gave them", out == `{"a":9007199254740993}`)
-	s.graft("x", "ask", "codex", "--name", "sx", "--schema", "s.json")
+	s.run("x", "ask", "codex", "--name", "sx", "--schema", "s.json")
 	s.want("a schema goes to Claude as text and to Codex as a file, kept beside the turn", has(s.call(6), `--json-schema {"type":"object"}`) && has(s.call(7), "--output-schema ", "/agents/sx/1.schema"))
 
 	s.env = append(s.env, "FAKE_PROSE=1")
-	out, _, _ = s.graft("x", "ask", "agy", "--name", "sa", "--schema", "s.json")
+	out, _, _ = s.run("x", "ask", "agy", "--name", "sa", "--schema", "s.json")
 	s.want("and agy's structured answer is the object alone, without the prose before it", out == `{"a":1}` && has(s.call(8), "--json-schema "))
-	out, _, _ = s.graft("x", "ask", "agy", "--name", "sa")
+	out, _, _ = s.run("x", "ask", "agy", "--name", "sa")
 	s.want("while a later turn with no schema answers in prose, though agy repeats the object", out == `Prose first. {"a":1}`)
 
 	s.env = append(s.env, "FAKE_PROSE=", "FAKE_NOSTRUCT=1")
-	_, _, code = s.graft("x", "ask", "claude", "--name", "ns", "--schema", "s.json")
+	_, _, code = s.run("x", "ask", "claude", "--name", "ns", "--schema", "s.json")
 	s.want("a schema turn the harness answered in prose alone is no answer", code == 3)
 
-	_, errb, code = s.graft("x", "ask", "agy", "--name", "b")
+	_, errb, code = s.run("x", "ask", "agy", "--name", "b")
 	s.want("an agent is asked as the role it was made as", code == 2 && has(errb, "ask it as builder"))
-	_, _, code = s.graft("x", "ask", "builder", "--name", "b", "--access", "read")
+	_, _, code = s.run("x", "ask", "builder", "--name", "b", "--access", "read")
 	s.want("and not for another access than it has", code == 2)
-	_, _, code = s.graft("x", "ask", "builder", "--name", "b", "--access", "write")
+	_, _, code = s.run("x", "ask", "builder", "--name", "b", "--access", "write")
 	s.want("though the access it has may be said again", code == 0)
-	_, errb, _ = s.graft("x", "ask", "codex", "--name", "pr", "--", "-p", "review")
+	_, errb, _ = s.run("x", "ask", "codex", "--name", "pr", "--", "-p", "review")
 	s.want("a Codex flag its resume cannot take is said to hold for the first turn only", has(errb, "resume takes no -p"))
-	s.graft("x", "ask", "codex", "--name", "eq", "--", "--model=m9")
-	s.graft("y", "ask", "codex", "--name", "eq")
+	s.run("x", "ask", "codex", "--name", "eq", "--", "--model=m9")
+	s.run("y", "ask", "codex", "--name", "eq")
 	s.want("a Codex flag written --model=x is kept on resume", has(s.call(len(strings.Split(strings.TrimSpace(cat(s.dir+"/log")), "\n"))-1), "resume t-1", "-m m9"))
-	_, errb, code = s.graft("", "ask", "codex", "review this", "--name", "pos")
+	_, errb, code = s.run("", "ask", "codex", "review this", "--name", "pos")
 	s.want("a prompt given as an argument is refused, not passed to the harness as a flag", code == 2 && has(errb, "standard input"))
-	_, _, code = s.graft("x", "ask", "codex", "--schema", ".")
+	_, _, code = s.run("x", "ask", "codex", "--schema", ".")
 	s.want("as is a schema that is no file", code == 2)
-	_, _, code = s.graft("", "status", "../x")
+	_, _, code = s.run("", "status", "../x")
 	s.want("a name is never a path", code == 2)
 
-	out, _, _ = s.graft("", "roles")
+	out, _, _ = s.run("", "roles")
 	s.want("roles prints the roles in effect", has(out, "arbiter agy", "builder codex access=write", "reviewer agy model=g4 effort=high"))
 	os.WriteFile(s.dir+"/roles", []byte("reviewer grok\n"), 0o644)
-	_, errb, code = s.graft("x", "ask", "reviewer")
+	_, errb, code = s.run("x", "ask", "reviewer")
 	s.want("a roles file naming an unknown harness is refused with its line", code == 2 && has(errb, "roles:1"))
-	_, errb, code = s.graft("x", "ask", "nobody")
+	_, errb, code = s.run("x", "ask", "nobody")
 	s.want("as is a role nobody defined", code == 2)
-	_, _, code = s.graft("", "ask", "codex")
+	_, _, code = s.run("", "ask", "codex")
 	s.want("and an empty prompt", code == 2)
 }
 
 func TestWorkingAgent(t *testing.T) {
 	s := scene(t)
 	s.env = append(s.env, "FAKE_SLEEP=2")
-	_, errb, code := s.graft("slow", "ask", "codex", "--name", "a", "--timeout", "300ms")
+	_, errb, code := s.run("slow", "ask", "codex", "--name", "a", "--timeout", "300ms")
 	s.want("a wait that times out exits 124 and leaves the turn running", code == 124 && has(errb, "still working"))
-	out, _, _ := s.graft("", "status", "a")
+	out, _, _ := s.run("", "status", "a")
 	s.want("the agent is working", out == "working")
-	_, _, code = s.graft("again", "ask", "codex", "--name", "a")
+	_, _, code = s.run("again", "ask", "codex", "--name", "a")
 	s.want("and is not prompted again meanwhile", code == 4)
-	_, _, code = s.graft("", "read", "a")
+	_, _, code = s.run("", "read", "a")
 	s.want("nor read", code == 4)
-	out, _, code = s.graft("", "wait", "a")
+	out, _, code = s.run("", "wait", "a")
 	s.want("wait gives the answer of the turn nobody waited for", code == 0 && out == "codex heard slow")
 	s.env = append(s.env, "FAKE_SLEEP=")
-	s.graft("next", "ask", "codex", "--name", "a")
+	s.run("next", "ask", "codex", "--name", "a")
 	s.want("whose session the next turn resumes", has(s.call(1), "resume t-1"))
 
 	s.env = append(s.env, "FAKE_SLEEP=1")
 	codes := make(chan int, 2)
 	for range 2 {
-		go func() { _, _, c := s.graft("both", "ask", "codex", "--name", "twin"); codes <- c }()
+		go func() { _, _, c := s.run("both", "ask", "codex", "--name", "twin"); codes <- c }()
 	}
 	c1, c2 := <-codes, <-codes
 	s.want("two asks of one name at once never share a turn: one is told it is working", c1+c2 == 4 && c1*c2 == 0 && cat(s.dir+"/state/agents/twin/2.prompt") == "")
 
 	s.env = append(s.env, "FAKE_SLEEP=", "FAKE_DENY=1")
-	out, errb, code = s.graft("review", "ask", "agy", "--name", "d")
+	out, errb, code = s.run("review", "ask", "agy", "--name", "d")
 	s.want("agy stopped at a command it may not run is asked once to go on, and its answer given", code == 0 && has(out, "agy heard The shell command you tried") && has(errb, "asking it once") && cat(s.dir+"/state/agents/d/2.prompt") != "")
 
 	s.env = append(s.env, "FAKE_DENY=", "FAKE_SLEEP=30")
-	s.graft("stuck", "ask", "agy", "--name", "b", "--timeout", "300ms")
-	out, _, _ = s.graft("", "stop", "b")
+	s.run("stuck", "ask", "agy", "--name", "b", "--timeout", "300ms")
+	out, _, _ = s.run("", "stop", "b")
 	s.want("stop ends a running turn", out == "b stopped")
-	for i := 0; i < 20 && func() bool { o, _, _ := s.graft("", "status", "b"); return o == "working" }(); i++ {
+	for i := 0; i < 20 && func() bool { o, _, _ := s.run("", "status", "b"); return o == "working" }(); i++ {
 		time.Sleep(100 * time.Millisecond)
 	}
-	out, _, _ = s.graft("", "status", "b")
+	out, _, _ = s.run("", "status", "b")
 	s.want("leaving the agent idle", out == "idle")
-	out, _, _ = s.graft("", "status")
+	out, _, _ = s.run("", "status")
 	s.want("status with no name lists every agent", has(out, "a\tidle\tcodex\tturn 2", "b\tidle\tagy\tturn 1"))
 }
 
@@ -264,9 +264,9 @@ func TestAgyFixes(t *testing.T) {
 	s.env = append(s.env, "FAKE_ENV_LOG="+envLog)
 
 	// agy read-only isolates git config; write access does not.
-	_, _, code := s.graft("hi", "ask", "agy", "--name", "ar")
+	_, _, code := s.run("hi", "ask", "agy", "--name", "ar")
 	s.want("agy read succeeds", code == 0)
-	_, _, code = s.graft("hi", "ask", "agy", "--name", "aw", "--access", "write")
+	_, _, code = s.run("hi", "ask", "agy", "--name", "aw", "--access", "write")
 	s.want("agy write succeeds", code == 0)
 	envLines := strings.Split(strings.TrimSpace(cat(envLog)), "\n")
 	s.want("agy read sets GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1",
@@ -274,15 +274,15 @@ func TestAgyFixes(t *testing.T) {
 
 	// Pretty-printed multi-line JSON and trailing log lines both parse cleanly.
 	s.env = append(s.env, "FAKE_PRETTY=1")
-	out, _, code := s.graft("one", "ask", "agy", "--name", "ap")
+	out, _, code := s.run("one", "ask", "agy", "--name", "ap")
 	s.want("pretty-printed JSON parses", code == 0 && out == "agy pretty one")
-	out, _, code = s.graft("two", "ask", "agy", "--name", "ap")
+	out, _, code = s.run("two", "ask", "agy", "--name", "ap")
 	s.want("and its conversation_id is resumed", code == 0 && has(cat(s.dir+"/log"), "--conversation c-pretty"))
 
 	s.env = append(s.env, "FAKE_PRETTY=", "FAKE_TRAILING=1")
-	out, _, code = s.graft("one", "ask", "agy", "--name", "at")
+	out, _, code = s.run("one", "ask", "agy", "--name", "at")
 	s.want("trailing non-JSON line does not break parsing", code == 0 && out == "agy trail one")
-	_, _, code = s.graft("two", "ask", "agy", "--name", "at")
+	_, _, code = s.run("two", "ask", "agy", "--name", "at")
 	s.want("and conversation_id is still resumed", code == 0 && has(cat(s.dir+"/log"), "--conversation c-trail"))
 
 	// agy denied_actions nudge also fires when wait follows a timeout, preserving schema.
@@ -290,9 +290,9 @@ func TestAgyFixes(t *testing.T) {
 	schema := s2.dir + "/s.json"
 	os.WriteFile(schema, []byte(`{"type":"object"}`), 0o644)
 	s2.env = append(s2.env, "FAKE_SLEEP=1", "FAKE_DENY=1")
-	_, _, code = s2.graft("review", "ask", "agy", "--name", "dw", "--schema", "s.json", "--timeout", "200ms")
+	_, _, code = s2.run("review", "ask", "agy", "--name", "dw", "--schema", "s.json", "--timeout", "200ms")
 	s2.want("slow agy times out with 124", code == 124)
-	out, errb, code := s2.graft("", "wait", "dw")
+	out, errb, code := s2.run("", "wait", "dw")
 	s2.want("wait recovers from denied_actions with one nudge and preserves schema",
 		code == 0 && out == `{"a":2}` && has(errb, "asking it once") && cat(s2.dir+"/state/agents/dw/2.schema") != "")
 }
@@ -302,10 +302,10 @@ func TestPanel(t *testing.T) {
 	s := scene(t)
 	s.env = append(s.env, "FAKE_SLEEP=1")
 	start := time.Now()
-	out, errb, code := s.graft("check this", "panel", "claude,codex,agy")
+	out, errb, code := s.run("check this", "panel", "claude,codex,agy")
 	elapsed := time.Since(start)
 	s.want("3-way panel succeeds concurrently", code == 0 && elapsed < 2500*time.Millisecond)
-	s.want("auto-generated panel name printed to stderr", has(errb, "graft: panel panel-"))
+	s.want("auto-generated panel name printed to stderr", has(errb, "multimodel: panel panel-"))
 	s.want("output has all three sections in order",
 		has(out, "=== claude (harness=claude", "claude heard check this",
 			"=== codex (harness=codex", "codex heard check this",
@@ -316,7 +316,7 @@ func TestPanel(t *testing.T) {
 	schema := s.dir + "/s.json"
 	os.WriteFile(schema, []byte(`{"type":"object"}`), 0o644)
 	outDir := s.dir + "/out"
-	out, _, code = s.graft("spec v1", "panel", "claude,codex,agy", "--name", "spec1", "--schema", "s.json", "--out-dir", outDir, "--json")
+	out, _, code = s.run("spec v1", "panel", "claude,codex,agy", "--name", "spec1", "--schema", "s.json", "--out-dir", outDir, "--json")
 	s.want("json panel with schema exits 0", code == 0)
 	var m panelManifest
 	s.want("stdout is valid panel JSON", json.Unmarshal([]byte(out), &m) == nil && m.Panel == "spec1" && len(m.Results) == 3)
@@ -333,13 +333,13 @@ func TestPanel(t *testing.T) {
 			cat(filepath.Join(outDir, "panel.json")) != "")
 
 	// Round 2 on the same panel name resumes each agent; single-agent follow-up also works.
-	out, _, code = s.graft("spec v2", "panel", "claude,codex", "--name", "spec1")
+	out, _, code = s.run("spec v2", "panel", "claude,codex", "--name", "spec1")
 	s.want("round 2 resumes panel agents", code == 0 && has(out, "claude heard spec v2", "codex heard spec v2"))
-	out, _, code = s.graft("follow up", "ask", "codex", "--name", "spec1-codex")
+	out, _, code = s.run("follow up", "ask", "codex", "--name", "spec1-codex")
 	s.want("single agent follow-up works on a panelist", code == 0 && out == "codex heard follow up")
 
 	// Duplicate targets get disambiguated slots.
-	out, _, code = s.graft("dup", "panel", "claude,claude", "--name", "d1", "--json")
+	out, _, code = s.run("dup", "panel", "claude,claude", "--name", "d1", "--json")
 	var dm panelManifest
 	s.want("duplicate targets get numbered slots",
 		code == 0 && json.Unmarshal([]byte(out), &dm) == nil &&
@@ -348,7 +348,7 @@ func TestPanel(t *testing.T) {
 	// Partial failure exits 3 while still returning the other answers.
 	s = scene(t)
 	s.env = append(s.env, "FAKE_FAIL_HARNESS=agy")
-	out, _, code = s.graft("diff", "panel", "claude,codex,agy", "--name", "p1", "--json")
+	out, _, code = s.run("diff", "panel", "claude,codex,agy", "--name", "p1", "--json")
 	var pm panelManifest
 	s.want("partial failure exits 3 with good answers preserved",
 		code == 3 && json.Unmarshal([]byte(out), &pm) == nil &&
@@ -357,26 +357,76 @@ func TestPanel(t *testing.T) {
 	// Partial timeout exits 124 while returning fast answers and letting wait collect the slow one.
 	s = scene(t)
 	s.env = append(s.env, "FAKE_SLEEP_HARNESS=codex", "FAKE_SLEEP_FOR=2")
-	out, _, code = s.graft("slow diff", "panel", "claude,codex", "--name", "pt", "--timeout", "300ms", "--json")
+	out, _, code = s.run("slow diff", "panel", "claude,codex", "--name", "pt", "--timeout", "300ms", "--json")
 	var tm panelManifest
 	s.want("partial timeout exits 124 with fast answer and slow status=timeout",
 		code == 124 && json.Unmarshal([]byte(out), &tm) == nil &&
 			tm.Results[0].Status == "ok" && tm.Results[1].Status == "timeout" && tm.Results[1].Exit == 124)
-	out, _, code = s.graft("", "wait", "pt-codex")
-	s.want("graft wait collects the timed-out panelist", code == 0 && out == "codex heard slow diff")
+	out, _, code = s.run("", "wait", "pt-codex")
+	s.want("multimodel wait collects the timed-out panelist", code == 0 && out == "codex heard slow diff")
 
 	// Usage errors exit 2 without starting any harness.
 	s = scene(t)
-	_, _, code = s.graft("x", "panel", "claude,nobody")
+	_, _, code = s.run("x", "panel", "claude,nobody")
 	s.want("unknown target exits 2 and runs nothing", code == 2 && cat(s.dir+"/log") == "")
-	_, _, code = s.graft("", "panel", "claude,codex")
+	_, _, code = s.run("", "panel", "claude,codex")
 	s.want("empty prompt exits 2", code == 2 && cat(s.dir+"/log") == "")
+}
+
+func TestPanelCross(t *testing.T) {
+	// Basic 3-way cross-pollination in text mode with --add-dir (verifies round 2 resumes cleanly).
+	s := scene(t)
+	outDir := s.dir + "/cross-out"
+	out, _, code := s.run("brainstorm caching", "panel", "claude,codex,agy", "--name", "idea1", "--cross", "--add-dir", "/tmp", "--out-dir", outDir)
+	s.want("3-way --cross succeeds", code == 0)
+	s.want("text output includes both Round 1 and Round 2 sections",
+		has(out, "## Round 1 (independent)", "## Round 2 (cross-pollinated)",
+			"=== claude (harness=claude agent=idea1-claude status=ok) ===",
+			"----- Peer A -----", "----- Peer B -----"))
+
+	// Check anonymization: claude's round-2 prompt contains codex & agy round-1 answers as Peer A / Peer B, NOT its own.
+	claudeR2Prompt := cat(s.dir + "/state/agents/idea1-claude/2.prompt")
+	s.want("claude round-2 prompt has Peer A (codex) and Peer B (agy) and not its own round-1 answer",
+		has(claudeR2Prompt, "----- Peer A -----\ncodex heard brainstorm caching", "----- Peer B -----\nagy heard brainstorm caching") &&
+			!has(claudeR2Prompt, "claude heard brainstorm caching"))
+	s.want("out-dir has r1, r2, and panel.json",
+		cat(filepath.Join(outDir, "claude-r1.txt")) == "claude heard brainstorm caching\n" &&
+			has(cat(filepath.Join(outDir, "claude-r2.txt")), "Peer A") &&
+			cat(filepath.Join(outDir, "panel.json")) != "")
+
+	// --cross-prompt implies --cross and uses custom prompt text; --json includes both round1 and final answer.
+	s = scene(t)
+	cp := s.dir + "/custom.txt"
+	os.WriteFile(cp, []byte("Synthesize the strongest hybrid."), 0o644)
+	out, _, code = s.run("design api", "panel", "claude,codex", "--name", "api1", "--cross-prompt", cp, "--json")
+	var m panelManifest
+	s.want("custom --cross-prompt JSON manifest has cross=true and round1 preserved",
+		code == 0 && json.Unmarshal([]byte(out), &m) == nil && m.Cross && len(m.Results) == 2 &&
+			m.Results[0].Round1 != nil && m.Results[0].Round1.Answer == "claude heard design api" &&
+			has(m.Results[0].Answer, "Synthesize the strongest hybrid.", "----- Peer A -----", "codex heard design api") &&
+			m.Results[1].Round1 != nil && has(m.Results[1].Answer, "claude heard design api"))
+
+	// Partial Round 1 failure: remaining 2 panelists still cross-pollinate with each other; exit code stays 3.
+	s = scene(t)
+	s.env = append(s.env, "FAKE_FAIL_HARNESS=agy")
+	out, _, code = s.run("hard problem", "panel", "claude,codex,agy", "--name", "part1", "--cross", "--json")
+	var pm panelManifest
+	s.want("partial round-1 failure still cross-pollinates surviving 2 panelists and exits 3",
+		code == 3 && json.Unmarshal([]byte(out), &pm) == nil &&
+			pm.Results[0].Round1 != nil && pm.Results[0].Status == "ok" && has(pm.Results[0].Answer, "codex heard hard problem") &&
+			pm.Results[1].Round1 != nil && pm.Results[1].Status == "ok" && has(pm.Results[1].Answer, "claude heard hard problem") &&
+			pm.Results[2].Round1 == nil && pm.Results[2].Status == "no_answer")
+
+	// --cross with a single target is a usage error (exit 2) and runs nothing.
+	s = scene(t)
+	_, _, code = s.run("solo", "panel", "claude", "--cross")
+	s.want("--cross with 1 target exits 2 and runs nothing", code == 2 && cat(s.dir+"/log") == "")
 }
 
 func TestPrune(t *testing.T) {
 	s := scene(t)
-	s.graft("old", "ask", "codex", "--name", "old1")
-	s.graft("fresh", "ask", "codex", "--name", "fresh1")
+	s.run("old", "ask", "codex", "--name", "old1")
+	s.run("fresh", "ask", "codex", "--name", "fresh1")
 
 	// Backdate old1's agent.json by 10 days.
 	tenDaysAgo := time.Now().Add(-10 * 24 * time.Hour)
@@ -384,22 +434,22 @@ func TestPrune(t *testing.T) {
 
 	// Start a running agent and backdate it too — prune must never delete a working agent.
 	s.env = append(s.env, "FAKE_SLEEP=30")
-	s.graft("busy", "ask", "agy", "--name", "busy1", "--timeout", "200ms")
+	s.run("busy", "ask", "agy", "--name", "busy1", "--timeout", "200ms")
 	os.Chtimes(s.dir+"/state/agents/busy1/agent.json", tenDaysAgo, tenDaysAgo)
 
-	out, _, code := s.graft("", "prune", "--older-than", "7d")
+	out, _, code := s.run("", "prune", "--older-than", "7d")
 	s.want("prune removes only old idle agents", code == 0 && out == "old1")
 	_, errOld := os.Stat(s.dir + "/state/agents/old1")
 	_, errFresh := os.Stat(s.dir + "/state/agents/fresh1")
 	_, errBusy := os.Stat(s.dir + "/state/agents/busy1")
 	s.want("old1 gone, fresh1 and busy1 kept", os.IsNotExist(errOld) && errFresh == nil && errBusy == nil)
 
-	out, _, code = s.graft("", "prune", "--all")
+	out, _, code = s.run("", "prune", "--all")
 	s.want("prune --all removes remaining idle agent but keeps busy1", code == 0 && out == "fresh1")
 	_, errBusy = os.Stat(s.dir + "/state/agents/busy1")
 	s.want("busy1 still kept", errBusy == nil)
 
-	s.graft("", "stop", "busy1")
-	out, _, code = s.graft("", "prune", "--all")
+	s.run("", "stop", "busy1")
+	out, _, code = s.run("", "prune", "--all")
 	s.want("stopped agent is now pruned by --all", code == 0 && out == "busy1")
 }

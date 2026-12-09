@@ -1,3 +1,3 @@
-module github.com/mascah/graft
+module github.com/mascah/multimodel
 
 go 1.26

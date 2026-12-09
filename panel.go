@@ -15,6 +15,21 @@ import (
 	"time"
 )
 
+const defaultCrossPrompt = `Below are independent responses to the same request from other reviewers who did not see yours. Review them critically against the evidence and your own analysis:
+1. Challenge the weakest assumption, gap, or error in each peer's response.
+2. Acknowledge anything a peer caught that you missed or got wrong.
+3. Give your revised, final recommendation (or strongest hybrid). Do not defer to peers just to agree.`
+
+type roundOutput struct {
+	Status     string          `json:"status"` // ok, no_answer, timeout, busy, failed
+	Exit       int             `json:"exit"`
+	Answer     string          `json:"answer,omitempty"`
+	Structured json.RawMessage `json:"structured,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	OutFile    string          `json:"out_file,omitempty"`
+	rawAnswer  string          // unformatted answer for text output and --out-dir
+}
+
 type panelResult struct {
 	Slot       string          `json:"slot"`
 	Target     string          `json:"target"`
@@ -26,11 +41,13 @@ type panelResult struct {
 	Structured json.RawMessage `json:"structured,omitempty"`
 	Error      string          `json:"error,omitempty"`
 	OutFile    string          `json:"out_file,omitempty"`
-	rawAnswer  string          // unformatted answer for text output and --out-dir
+	Round1     *roundOutput    `json:"round1,omitempty"`
+	rawAnswer  string          // unformatted final answer for text output and --out-dir
 }
 
 type panelManifest struct {
 	Panel   string        `json:"panel"`
+	Cross   bool          `json:"cross,omitempty"`
 	Results []panelResult `json:"results"`
 }
 
@@ -46,6 +63,8 @@ func panel(args []string) int {
 	timeout := fs.Duration("timeout", 0, "")
 	outDir := fs.String("out-dir", "", "")
 	asJSON := fs.Bool("json", false, "")
+	cross := fs.Bool("cross", false, "")
+	crossPromptFile := fs.String("cross-prompt", "", "")
 	var addDirs multi
 	fs.Var(&addDirs, "add-dir", "")
 	if fs.Parse(args[1:]) != nil {
@@ -63,6 +82,22 @@ func panel(args []string) int {
 			return bad("panel: empty target in %q", args[0])
 		}
 		targets = append(targets, t)
+	}
+
+	doCross := *cross || *crossPromptFile != ""
+	crossIntro := defaultCrossPrompt
+	if *crossPromptFile != "" {
+		b, err := os.ReadFile(*crossPromptFile)
+		if err != nil {
+			return bad("panel: cannot read --cross-prompt %s: %v", *crossPromptFile, err)
+		}
+		crossIntro = strings.TrimSpace(string(b))
+		if crossIntro == "" {
+			return bad("panel: --cross-prompt %s is empty", *crossPromptFile)
+		}
+	}
+	if doCross && len(targets) < 2 {
+		return bad("panel: --cross requires at least two targets")
 	}
 
 	autoNamed := *name == ""
@@ -154,10 +189,11 @@ func panel(args []string) int {
 		}
 	}
 	if autoNamed {
-		fmt.Fprintln(os.Stderr, "graft: panel", *name)
+		fmt.Fprintln(os.Stderr, "multimodel: panel", *name)
 	}
 	prompt := string(text)
 
+	// Round 1: independent responses in parallel.
 	results := make([]panelResult, len(specs))
 	var wg sync.WaitGroup
 	for i, sp := range specs {
@@ -169,21 +205,73 @@ func panel(args []string) int {
 	}
 	wg.Wait()
 
+	ext := ".txt"
+	if *schema != "" {
+		ext = ".json"
+	}
 	if *outDir != "" {
-		ext := ".txt"
-		if *schema != "" {
-			ext = ".json"
+		suffix := ext
+		if doCross {
+			suffix = "-r1" + ext
 		}
 		for i := range results {
 			if results[i].Status == "ok" {
-				outPath := filepath.Join(*outDir, results[i].Slot+ext)
+				outPath := filepath.Join(*outDir, results[i].Slot+suffix)
 				must(os.WriteFile(outPath, []byte(results[i].rawAnswer+"\n"), 0o644))
 				results[i].OutFile = outPath
 			}
 		}
 	}
 
-	manifest := panelManifest{Panel: *name, Results: results}
+	// Round 2 (--cross): each answering panelist critiques anonymized peer answers in its own conversation.
+	ranCross := false
+	if doCross {
+		var okIndices []int
+		for i, r := range results {
+			if r.Status == "ok" {
+				okIndices = append(okIndices, i)
+			}
+		}
+		if len(okIndices) >= 2 {
+			ranCross = true
+			r2 := make([]panelResult, len(specs))
+			var wg2 sync.WaitGroup
+			for _, idx := range okIndices {
+				peerPrompt := buildCrossPrompt(crossIntro, idx, okIndices, results)
+				sp := specs[idx]
+				wg2.Add(1)
+				go func(i int, sp slotSpec, p string) {
+					defer wg2.Done()
+					// Pass nil addDirs on Round 2 because the agent already exists with its fixed addDirs.
+					r2[i] = runPanelSlot(sp.slot, sp.target, sp.agent, sp.fresh, p, *dir, *access, *schema, *timeout, nil)
+				}(idx, sp, peerPrompt)
+			}
+			wg2.Wait()
+
+			for _, idx := range okIndices {
+				r1 := results[idx]
+				prev := &roundOutput{
+					Status:     r1.Status,
+					Exit:       r1.Exit,
+					Answer:     r1.Answer,
+					Structured: r1.Structured,
+					Error:      r1.Error,
+					OutFile:    r1.OutFile,
+					rawAnswer:  r1.rawAnswer,
+				}
+				next := r2[idx]
+				next.Round1 = prev
+				if *outDir != "" && next.Status == "ok" {
+					outPath := filepath.Join(*outDir, next.Slot+"-r2"+ext)
+					must(os.WriteFile(outPath, []byte(next.rawAnswer+"\n"), 0o644))
+					next.OutFile = outPath
+				}
+				results[idx] = next
+			}
+		}
+	}
+
+	manifest := panelManifest{Panel: *name, Cross: doCross, Results: results}
 	if *outDir != "" {
 		b, _ := json.MarshalIndent(manifest, "", "  ")
 		must(os.WriteFile(filepath.Join(*outDir, "panel.json"), append(b, '\n'), 0o644))
@@ -192,16 +280,38 @@ func panel(args []string) int {
 	if *asJSON {
 		b, _ := json.MarshalIndent(manifest, "", "  ")
 		fmt.Println(string(b))
+	} else if ranCross {
+		fmt.Println("## Round 1 (independent)")
+		fmt.Println()
+		for i, r := range results {
+			if i > 0 {
+				fmt.Println()
+			}
+			if r.Round1 != nil {
+				printSection(r.Slot, r.Harness, r.Agent, r.Round1.Status, r.Round1.Exit, r.Round1.rawAnswer, r.Round1.Error)
+			} else {
+				printSection(r.Slot, r.Harness, r.Agent, r.Status, r.Exit, r.rawAnswer, r.Error)
+			}
+		}
+		fmt.Println()
+		fmt.Println("## Round 2 (cross-pollinated)")
+		fmt.Println()
+		for i, r := range results {
+			if i > 0 {
+				fmt.Println()
+			}
+			if r.Round1 != nil {
+				printSection(r.Slot, r.Harness, r.Agent, r.Status, r.Exit, r.rawAnswer, r.Error)
+			} else {
+				printSection(r.Slot, r.Harness, r.Agent, "skipped", r.Exit, "", fmt.Sprintf("not included in round 2 (round 1: %s)", r.Status))
+			}
+		}
 	} else {
 		for i, r := range results {
 			if i > 0 {
 				fmt.Println()
 			}
-			if r.Status == "ok" {
-				fmt.Printf("=== %s (harness=%s agent=%s status=ok) ===\n%s\n", r.Slot, r.Harness, r.Agent, r.rawAnswer)
-			} else {
-				fmt.Printf("=== %s (harness=%s agent=%s status=%s exit=%d) ===\n%s\n", r.Slot, r.Harness, r.Agent, r.Status, r.Exit, r.Error)
-			}
+			printSection(r.Slot, r.Harness, r.Agent, r.Status, r.Exit, r.rawAnswer, r.Error)
 		}
 	}
 
@@ -224,6 +334,35 @@ func panel(args []string) int {
 	default:
 		return 1
 	}
+}
+
+func printSection(slot, harness, agentName, status string, exitCode int, rawAnswer, errMsg string) {
+	if status == "ok" {
+		fmt.Printf("=== %s (harness=%s agent=%s status=ok) ===\n%s\n", slot, harness, agentName, rawAnswer)
+	} else {
+		fmt.Printf("=== %s (harness=%s agent=%s status=%s exit=%d) ===\n%s\n", slot, harness, agentName, status, exitCode, errMsg)
+	}
+}
+
+func peerLabel(n int) string {
+	if n < 26 {
+		return string(rune('A' + n))
+	}
+	return strconv.Itoa(n + 1)
+}
+
+func buildCrossPrompt(intro string, selfIdx int, okIndices []int, results []panelResult) string {
+	var b strings.Builder
+	b.WriteString(intro)
+	peerNum := 0
+	for _, idx := range okIndices {
+		if idx == selfIdx {
+			continue
+		}
+		fmt.Fprintf(&b, "\n\n----- Peer %s -----\n%s", peerLabel(peerNum), results[idx].rawAnswer)
+		peerNum++
+	}
+	return b.String()
 }
 
 func runPanelSlot(slot, target, agentName string, fresh *agent, prompt, dirFlag, accessFlag, schema string, timeout time.Duration, addDirs multi) panelResult {
@@ -317,7 +456,7 @@ func prune(args []string) int {
 		return 0
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "graft: %v\n", err)
+		fmt.Fprintf(os.Stderr, "multimodel: %v\n", err)
 		return 1
 	}
 	var names []string
@@ -351,7 +490,7 @@ func prune(args []string) int {
 		err := os.RemoveAll(dirOf(n))
 		unlock()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "graft: prune %s: %v\n", n, err)
+			fmt.Fprintf(os.Stderr, "multimodel: prune %s: %v\n", n, err)
 			continue
 		}
 		fmt.Println(n)
