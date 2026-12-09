@@ -72,7 +72,7 @@ type sc struct {
 
 func scene(t *testing.T) *sc {
 	d := t.TempDir()
-	return &sc{t, d, []string{"MULTIMODEL_STATE=" + d + "/state", "MULTIMODEL_ROLES=" + d + "/roles", "FAKE_LOG=" + d + "/log"}}
+	return &sc{t, d, []string{"MULTIMODEL_STATE=" + d + "/state", "MULTIMODEL_CONFIG=" + d + "/config.toml", "FAKE_LOG=" + d + "/log"}}
 }
 
 // Runs multimodel with the prompt on its standard input: its output, what it said
@@ -151,35 +151,72 @@ func TestTurns(t *testing.T) {
 	}
 }
 
-func TestRolesAndFlags(t *testing.T) {
+func TestConfigAndFlags(t *testing.T) {
 	s := scene(t)
-	out, _, code := s.run("x", "ask", "reviewer", "--name", "r")
-	s.want("with no roles file the reviewer is codex", code == 0 && has(out, "codex heard"))
-	_, errb, _ := s.run("x", "ask", "arbiter")
-	s.want("the arbiter is agy, and an unnamed agent is named on standard error", has(s.call(1), "agy ") && has(errb, "multimodel: agent arbiter-"))
+	// Without a config file, defaults work and "config" reports default status.
+	out, _, code := s.run("", "config")
+	s.want("config works with no file", code == 0 && has(out, "Default panel: claude, codex, agy", "default; run"))
 
-	os.WriteFile(s.dir+"/roles", []byte("# mine\nreviewer agy model=g4 effort=high\nbuilder codex access=write # writes\n"), 0o644)
-	s.run("x", "ask", "reviewer", "--name", "r2")
-	s.want("the file's line replaces the built-in role, with its model and effort", has(s.call(2), "agy --output-format json --mode plan --sandbox --settings {", "} --model g4 --effort high"))
+	// init creates config.toml, refuses overwrite without --force, overwrites with --force.
+	out, _, code = s.run("", "init")
+	s.want("init creates config.toml", code == 0 && out == s.dir+"/config.toml" && has(cat(s.dir+"/config.toml"), `panel = ["claude", "codex", "agy"]`))
+	_, errb, code := s.run("", "init")
+	s.want("init without --force refuses overwrite", code == 1 && has(errb, "already exists"))
+	_, _, code = s.run("", "init", "--force")
+	s.want("init --force overwrites", code == 0)
+
+	// Unnamed agent prints generated name to stderr.
+	_, errb, code = s.run("x", "ask", "agy")
+	s.want("an unnamed agent is named on standard error", code == 0 && has(s.call(0), "agy ") && has(errb, "multimodel: agent agy-"))
+
+	cfgText := `
+# Personal panel and harness defaults
+panel = ["claude", "codex", "agy"]
+
+[claude]
+model = "claude-opus-5-5"
+effort = "high"
+
+[codex]
+model = "gpt-6.2-sol"
+effort = "high"
+
+[agy]
+model = "g4"
+effort = "high"
+
+[panels]
+quick = ["claude", "codex"]
+
+[roles.builder]
+harness = "codex"
+access = "write" # writes
+`
+	os.WriteFile(s.dir+"/config.toml", []byte(cfgText), 0o644)
+
+	s.run("x", "ask", "agy", "--name", "r2")
+	s.want("[agy] defaults apply model and effort", has(s.call(1), "agy --output-format json --mode plan --sandbox --settings {", "} --model g4 --effort high"))
 	s.run("x", "ask", "builder", "--name", "b", "--add-dir", "/tmp/a", "--add-dir", "/tmp/b", "--effort", "low", "--", "-c", "x=1")
 	s.want("write access, a flag's override, added folders and the harness's own flags reach the first turn",
-		has(s.call(3), `codex exec -s workspace-write --skip-git-repo-check -c model_reasoning_effort="low" --add-dir /tmp/a --add-dir /tmp/b -c x=1 --json`))
+		has(s.call(2), `codex exec -s workspace-write --skip-git-repo-check -c model_reasoning_effort="low" --add-dir /tmp/a --add-dir /tmp/b -c x=1 --json`))
 	s.run("y", "ask", "builder", "--name", "b")
 	s.want("and a resume, where Codex takes them as config",
-		has(s.call(4), `resume t-1 -c sandbox_mode="workspace-write"`, `-c model_reasoning_effort="low"`, "-c x=1", `writable_roots=["/tmp/a","/tmp/b"]`) && !has(s.call(4), "--add-dir"))
+		has(s.call(3), `resume t-1 -c sandbox_mode="workspace-write"`, `-c model_reasoning_effort="low"`, "-c x=1", `writable_roots=["/tmp/a","/tmp/b"]`) && !has(s.call(3), "--add-dir"))
 	s.run("x", "ask", "claude", "--name", "w", "--access", "write", "--model", "opus")
-	s.want("a harness is named directly, Claude writing in auto mode", has(s.call(5), "--permission-mode auto --model opus") && !has(s.call(5), "--tools"))
+	s.want("CLI flags override [claude] model while keeping configured effort", has(s.call(4), "--permission-mode auto --model opus --effort high") && !has(s.call(4), "--tools"))
 
 	schema := s.dir + "/s.json"
 	os.WriteFile(schema, []byte(`{"type":"object"}`), 0o644)
 	out, _, _ = s.run("x", "ask", "claude", "--name", "sc", "--schema", "s.json")
 	s.want("a schema turn answers with the object alone, its numbers as the harness gave them", out == `{"a":9007199254740993}`)
 	s.run("x", "ask", "codex", "--name", "sx", "--schema", "s.json")
-	s.want("a schema goes to Claude as text and to Codex as a file, kept beside the turn", has(s.call(6), `--json-schema {"type":"object"}`) && has(s.call(7), "--output-schema ", "/agents/sx/1.schema"))
+	s.want("a schema goes to Claude as text and to Codex as a file, with configured models",
+		has(s.call(5), `--model claude-opus-5-5 --effort high`, `--json-schema {"type":"object"}`) &&
+			has(s.call(6), "-m gpt-6.2-sol", "--output-schema ", "/agents/sx/1.schema"))
 
 	s.env = append(s.env, "FAKE_PROSE=1")
 	out, _, _ = s.run("x", "ask", "agy", "--name", "sa", "--schema", "s.json")
-	s.want("and agy's structured answer is the object alone, without the prose before it", out == `{"a":1}` && has(s.call(8), "--json-schema "))
+	s.want("and agy's structured answer is the object alone, without the prose before it", out == `{"a":1}` && has(s.call(7), "--json-schema "))
 	out, _, _ = s.run("x", "ask", "agy", "--name", "sa")
 	s.want("while a later turn with no schema answers in prose, though agy repeats the object", out == `Prose first. {"a":1}`)
 
@@ -205,13 +242,27 @@ func TestRolesAndFlags(t *testing.T) {
 	_, _, code = s.run("", "status", "../x")
 	s.want("a name is never a path", code == 2)
 
-	out, _, _ = s.run("", "roles")
-	s.want("roles prints the roles in effect", has(out, "arbiter agy", "builder codex access=write", "reviewer agy model=g4 effort=high"))
-	os.WriteFile(s.dir+"/roles", []byte("reviewer grok\n"), 0o644)
-	_, errb, code = s.run("x", "ask", "reviewer")
-	s.want("a roles file naming an unknown harness is refused with its line", code == 2 && has(errb, "roles:1"))
+	out, _, code = s.run("", "config")
+	s.want("config prints loaded panel, harnesses, named panels, and roles",
+		code == 0 && has(out, "(loaded)", "Default panel: claude, codex, agy",
+			"model=claude-opus-5-5 effort=high", "model=gpt-6.2-sol effort=high",
+			"@quick", "claude, codex", "builder", "codex access=write"))
+
+	os.WriteFile(s.dir+"/config.toml", []byte("[roles.bad]\nharness = \"grok\"\n"), 0o644)
+	_, errb, code = s.run("x", "ask", "bad")
+	s.want("a config naming an unknown harness is refused with its line", code == 2 && has(errb, "config.toml:2"))
+
+	os.WriteFile(s.dir+"/config.toml", []byte("panel = [\"claude\", \"ghost\"]\n"), 0o644)
+	_, errb, code = s.run("", "config")
+	s.want("a panel referencing an unknown target is refused with its line", code == 2 && has(errb, "config.toml:1", "ghost"))
+
+	os.WriteFile(s.dir+"/config.toml", []byte("[roles.claude]\nharness = \"claude\"\n"), 0o644)
+	_, errb, code = s.run("", "config")
+	s.want("[roles.<harness>] guides user to use [<harness>] instead", code == 2 && has(errb, "with [claude] instead of [roles.claude]"))
+
+	os.Remove(s.dir + "/config.toml")
 	_, errb, code = s.run("x", "ask", "nobody")
-	s.want("as is a role nobody defined", code == 2)
+	s.want("an unknown role is refused", code == 2 && has(errb, "nobody"))
 	_, _, code = s.run("", "ask", "codex")
 	s.want("and an empty prompt", code == 2)
 }
@@ -371,6 +422,45 @@ func TestPanel(t *testing.T) {
 	s.want("unknown target exits 2 and runs nothing", code == 2 && cat(s.dir+"/log") == "")
 	_, _, code = s.run("", "panel", "claude,codex")
 	s.want("empty prompt exits 2", code == 2 && cat(s.dir+"/log") == "")
+	_, _, code = s.run("x", "panel", "@missing")
+	s.want("unknown @preset exits 2", code == 2 && cat(s.dir+"/log") == "")
+
+	// Zero-arg default panel, configured harness models, flags-before-target, and @preset.
+	s = scene(t)
+	os.WriteFile(s.dir+"/config.toml", []byte(`
+panel = ["claude", "codex", "agy"]
+
+[claude]
+model = "claude-opus-5-5"
+effort = "high"
+
+[codex]
+model = "gpt-6.2-sol"
+effort = "high"
+
+[agy]
+model = "gemini-4-neon-high"
+
+[panels]
+quick = ["claude", "codex"]
+`), 0o644)
+	out, _, code = s.run("review spec", "panel", "--name", "def1")
+	s.want("zero-arg panel uses default panel and configured models",
+		code == 0 &&
+			has(out, "claude heard review spec", "codex heard review spec", "agy heard review spec") &&
+			has(cat(s.dir+"/log"), "--model claude-opus-5-5 --effort high", "-m gpt-6.2-sol", `model_reasoning_effort="high"`, "--model gemini-4-neon-high"))
+
+	out, _, code = s.run("quick check", "panel", "@quick", "--name", "q1", "--json")
+	var qm1 panelManifest
+	s.want("@preset before flags runs named panel",
+		code == 0 && json.Unmarshal([]byte(out), &qm1) == nil && len(qm1.Results) == 2 &&
+			qm1.Results[0].Harness == "claude" && qm1.Results[1].Harness == "codex")
+
+	out, _, code = s.run("quick check", "panel", "--json", "--name", "q2", "@quick")
+	var qm2 panelManifest
+	s.want("flags before @preset runs named panel",
+		code == 0 && json.Unmarshal([]byte(out), &qm2) == nil && len(qm2.Results) == 2 &&
+			qm2.Results[0].Harness == "claude" && qm2.Results[1].Harness == "codex")
 }
 
 func TestPanelCross(t *testing.T) {

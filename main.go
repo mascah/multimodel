@@ -21,30 +21,29 @@ import (
 
 const usage = `multimodel: run coding agents headless across Claude Code, Codex and Antigravity.
 
-  multimodel ask <role|harness> [--name N] [--dir D] [--access read|write] [--model M] [--effort E]
+  multimodel init [--force]               create ~/.config/multimodel/config.toml
+  multimodel config                       show effective panel, models, roles, and harnesses
+  multimodel panel [targets|@preset] [--name N] [--dir D] [--access read|write]
+                   [--add-dir D]... [--schema F] [--timeout T] [--out-dir D] [--json]
+                   [--cross] [--cross-prompt F]
+        Run one prompt on standard input across several harnesses or roles in
+        parallel, each as agent <name>-<slot>. Omit targets to use the default
+        panel from config.toml (claude,codex,agy). With --cross, run a second
+        round where each panelist critiques anonymized peer answers.
+  multimodel ask <harness|role> [--name N] [--dir D] [--access read|write] [--model M] [--effort E]
                  [--add-dir D]... [--schema F] [--timeout T] [-- harness flags]
         The prompt on standard input, the answer on standard output. --name
         continues that agent's conversation, or makes it; without it a new
         agent is made and named on standard error. --schema is a JSON Schema
         file the answer must fit. All else is fixed when the agent is made.
-  multimodel panel <target>[,<target>...] [--name N] [--dir D] [--access read|write]
-                   [--add-dir D]... [--schema F] [--timeout T] [--out-dir D] [--json]
-                   [--cross] [--cross-prompt F]
-        Run one prompt on standard input across several roles or harnesses in
-        parallel, each as agent <name>-<slot>. With --cross, run a second round
-        where each panelist critiques and revises after seeing anonymized peer
-        answers. Partial answers are still reported on failure or timeout.
-  multimodel wait <name> [--timeout T]   wait for its running turn, then print its answer
-  multimodel read <name>                 print its latest answer
-  multimodel status [--json] [<name>]    working, idle or none; with no name, every agent
-  multimodel stop <name>                 end its running turn
+  multimodel wait <name> [--timeout T]    wait for its running turn, then print its answer
+  multimodel read <name>                  print its latest answer
+  multimodel status [--json] [<name>]     working, idle or none; with no name, every agent
+  multimodel stop <name>                  end its running turn
   multimodel prune [--older-than 7d] [--all]  remove idle agents older than duration
-  multimodel roles                       the roles in effect, and the harnesses installed
 
-A role is a line of ~/.config/multimodel/roles (or $MULTIMODEL_ROLES):
-  <role> <harness> [model=M] [effort=E] [access=read|write]
-Without the file, reviewer is codex and arbiter is agy. Harnesses: claude, codex, agy.
-Agents are kept under ~/.local/state/multimodel (or $MULTIMODEL_STATE).
+Config: ~/.config/multimodel/config.toml (or $MULTIMODEL_CONFIG).
+State:  ~/.local/state/multimodel (or $MULTIMODEL_STATE).
 
 Exit: 0 answered, 1 failed, 2 usage, 3 no answer (or partial panel),
 4 the agent is still working, 124 timed out waiting (the turn goes on).
@@ -65,7 +64,17 @@ var state = func() string {
 var nameOK = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func main() {
-	cmds := map[string]func([]string) int{"ask": ask, "panel": panel, "wait": wait, "read": read, "status": status, "stop": stop, "prune": prune, "roles": listRoles}
+	cmds := map[string]func([]string) int{
+		"init":   initConfig,
+		"config": showConfig,
+		"panel":  panel,
+		"ask":    ask,
+		"wait":   wait,
+		"read":   read,
+		"status": status,
+		"stop":   stop,
+		"prune":  prune,
+	}
 	if len(os.Args) > 1 {
 		if f, ok := cmds[os.Args[1]]; ok {
 			os.Exit(f(os.Args[2:]))
@@ -82,56 +91,6 @@ func main() {
 func bad(format string, a ...any) int {
 	fmt.Fprintf(os.Stderr, "multimodel: "+format+"\n", a...)
 	return 2
-}
-
-type role struct{ Harness, Model, Effort, Access string }
-
-func rolesFile() string {
-	if f := os.Getenv("MULTIMODEL_ROLES"); f != "" {
-		return f
-	}
-	c := os.Getenv("XDG_CONFIG_HOME")
-	if c == "" {
-		c = os.Getenv("HOME") + "/.config"
-	}
-	return c + "/multimodel/roles"
-}
-
-// The roles in effect: the two built in, then the file's, a role a line.
-func roles() (map[string]role, error) {
-	rs := map[string]role{"reviewer": {Harness: "codex"}, "arbiter": {Harness: "agy"}}
-	b, err := os.ReadFile(rolesFile())
-	if os.IsNotExist(err) {
-		return rs, nil
-	} else if err != nil {
-		return nil, err
-	}
-	for i, l := range strings.Split(string(b), "\n") {
-		f := strings.Fields(strings.SplitN(l, "#", 2)[0])
-		if len(f) == 0 {
-			continue
-		}
-		at := fmt.Sprintf("%s:%d", rolesFile(), i+1)
-		if len(f) < 2 || !slices.Contains(harnesses, f[1]) {
-			return nil, fmt.Errorf("%s: want <role> <harness> [key=value]..., the harness one of %s", at, strings.Join(harnesses, ", "))
-		}
-		r := role{Harness: f[1]}
-		for _, kv := range f[2:] {
-			k, v, _ := strings.Cut(kv, "=")
-			switch {
-			case k == "model" && v != "":
-				r.Model = v
-			case k == "effort" && v != "":
-				r.Effort = v
-			case k == "access" && (v == "read" || v == "write"):
-				r.Access = v
-			default:
-				return nil, fmt.Errorf("%s: %q is not model=M, effort=E or access=read|write", at, kv)
-			}
-		}
-		rs[f[0]] = r
-	}
-	return rs, nil
 }
 
 type multi []string
@@ -164,13 +123,10 @@ func checkTaken(a *agent, target, name, dirFlag, accessFlag, modelFlag, effortFl
 	return 0, ""
 }
 
-func resolveNewAgent(target string, rs map[string]role, accessFlag, modelFlag, effortFlag, dirAbs string, addDirs, rest []string) (*agent, string) {
-	r, ok := rs[target]
+func resolveNewAgent(target string, cfg *config, accessFlag, modelFlag, effortFlag, dirAbs string, addDirs, rest []string) (*agent, string) {
+	r, ok := cfg.lookup(target)
 	if !ok {
-		if !slices.Contains(harnesses, target) {
-			return nil, fmt.Sprintf("%q is no role of %s and no harness (%s)", target, rolesFile(), strings.Join(harnesses, ", "))
-		}
-		r = role{Harness: target}
+		return nil, fmt.Sprintf("%q is not a harness (%s) or role in %s", target, strings.Join(harnesses, ", "), cfg.Path)
 	}
 	for _, o := range []struct{ to *string; from string }{{&r.Access, accessFlag}, {&r.Model, modelFlag}, {&r.Effort, effortFlag}} {
 		if o.from != "" {
@@ -255,7 +211,7 @@ func ask(args []string) int {
 			return code
 		}
 	} else {
-		rs, err := roles()
+		cfg, err := loadConfig()
 		if err != nil {
 			return bad("%v", err)
 		}
@@ -267,7 +223,7 @@ func ask(args []string) int {
 			addDirs[i], _ = filepath.Abs(x)
 		}
 		var msg string
-		a, msg = resolveNewAgent(args[0], rs, *access, *model, *effort, d, addDirs, rest)
+		a, msg = resolveNewAgent(args[0], cfg, *access, *model, *effort, d, addDirs, rest)
 		if a == nil {
 			return bad("ask: %s", msg)
 		}
@@ -449,34 +405,6 @@ func status(args []string) int {
 			continue
 		}
 		fmt.Printf("%s\t%s\t%s\tturn %d\t%s\n", r.Name, r.State, r.Harness, r.Turn, r.Dir)
-	}
-	return 0
-}
-
-func listRoles([]string) int {
-	rs, err := roles()
-	if err != nil {
-		return bad("%v", err)
-	}
-	names := make([]string, 0, len(rs))
-	for n := range rs {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
-		r := rs[n]
-		l := []string{n, r.Harness}
-		for _, kv := range [][2]string{{"model", r.Model}, {"effort", r.Effort}, {"access", r.Access}} {
-			if kv[1] != "" {
-				l = append(l, kv[0]+"="+kv[1])
-			}
-		}
-		fmt.Println(strings.Join(l, " "))
-	}
-	for _, h := range harnesses {
-		if _, err := exec.LookPath(h); err != nil {
-			fmt.Printf("# %s is not installed\n", h)
-		}
 	}
 	return 0
 }

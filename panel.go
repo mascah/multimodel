@@ -52,8 +52,11 @@ type panelManifest struct {
 }
 
 func panel(args []string) int {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return bad("panel: list comma-separated roles or harnesses first (e.g. claude,codex,agy)")
+	targetArg := ""
+	flagArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		targetArg = args[0]
+		flagArgs = args[1:]
 	}
 	fs := flagSet("panel")
 	name := fs.String("name", "", "")
@@ -67,21 +70,45 @@ func panel(args []string) int {
 	crossPromptFile := fs.String("cross-prompt", "", "")
 	var addDirs multi
 	fs.Var(&addDirs, "add-dir", "")
-	if fs.Parse(args[1:]) != nil {
+	if fs.Parse(flagArgs) != nil {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		return bad("panel: unexpected argument %q (the prompt goes on standard input)", fs.Arg(0))
+		if targetArg == "" && fs.NArg() == 1 {
+			targetArg = fs.Arg(0)
+		} else {
+			badArg := fs.Arg(0)
+			if targetArg == "" && fs.NArg() > 1 {
+				badArg = fs.Arg(1)
+			}
+			return bad("panel: unexpected argument %q (the prompt goes on standard input)", badArg)
+		}
 	}
 
-	rawTargets := strings.Split(args[0], ",")
-	targets := make([]string, 0, len(rawTargets))
-	for _, t := range rawTargets {
-		t = strings.TrimSpace(t)
-		if t == "" {
-			return bad("panel: empty target in %q", args[0])
+	cfg, err := loadConfig()
+	if err != nil {
+		return bad("%v", err)
+	}
+
+	var targets []string
+	switch {
+	case targetArg == "":
+		targets = append([]string(nil), cfg.Panel...)
+	case strings.HasPrefix(targetArg, "@"):
+		pname := strings.TrimPrefix(targetArg, "@")
+		ts, ok := cfg.Panels[pname]
+		if !ok {
+			return bad("panel: no panel @%s in %s", pname, cfg.Path)
 		}
-		targets = append(targets, t)
+		targets = append([]string(nil), ts...)
+	default:
+		for _, t := range strings.Split(targetArg, ",") {
+			t = strings.TrimSpace(t)
+			if t == "" {
+				return bad("panel: empty target in %q", targetArg)
+			}
+			targets = append(targets, t)
+		}
 	}
 
 	doCross := *cross || *crossPromptFile != ""
@@ -130,11 +157,6 @@ func panel(args []string) int {
 		*outDir = absOut
 	}
 
-	rs, err := roles()
-	if err != nil {
-		return bad("%v", err)
-	}
-
 	// Count duplicate targets so repeated targets get distinct slots (e.g. claude-1, claude-2).
 	counts := map[string]int{}
 	for _, t := range targets {
@@ -171,7 +193,7 @@ func panel(args []string) int {
 		if !nameOK.MatchString(agentName) {
 			return bad("panel: invalid agent name %q", agentName)
 		}
-		a, msg := resolveNewAgent(t, rs, *access, "", "", d, addDirs, nil)
+		a, msg := resolveNewAgent(t, cfg, *access, "", "", d, addDirs, nil)
 		if a == nil {
 			return bad("panel: %s", msg)
 		}

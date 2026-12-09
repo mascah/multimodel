@@ -6,11 +6,13 @@ prompt goes in on standard input and the answer comes out on standard output;
 multimodel keeps each conversation so later turns continue it.
 
 ```sh
-git diff HEAD | multimodel ask reviewer --name r1                      # one role, read-only
-echo "and the second finding?" | multimodel ask reviewer --name r1     # same conversation
-multimodel panel claude,codex,agy --timeout 9m < brief.md              # three independent reviews at once
-multimodel panel claude,codex,agy --cross --timeout 9m < problem.md    # diverge, then critique each other
-multimodel ask agy --access write --dir ../worktree < task.md          # a harness by name, writing
+multimodel init                                  # create ~/.config/multimodel/config.toml
+multimodel config                                # verify panel, models, and installed CLIs
+
+multimodel panel < brief.md                      # run your default panel in parallel
+multimodel panel --cross < problem.md            # round 1 blind, round 2 peer critique
+multimodel panel claude,codex < brief.md         # ad-hoc subset (uses your [claude]/[codex] defaults)
+multimodel ask claude --name r1 < question.md    # single harness, persistent conversation
 ```
 
 It knows nothing of who calls it. Drive it from Claude Code (`CLAUDE.local.md`
@@ -18,26 +20,111 @@ or hooks), Codex, `agy`, scripts, or your terminal.
 
 ## Install
 
-Go 1.26, and the harnesses you mean to use on `PATH`, signed in:
+Go 1.26, and the harnesses you mean to use (`claude`, `codex`, `agy`) on `PATH`, signed in:
 
 ```sh
 go build -o ~/.local/bin/multimodel .
 ```
 
+## Quick Setup
+
+Run `multimodel init` to create `~/.config/multimodel/config.toml` (or set
+`$MULTIMODEL_CONFIG`), then uncomment and set the models you want:
+
+```toml
+# Default targets when you run `multimodel panel` with no arguments
+panel = ["claude", "codex", "agy"]
+
+# Defaults for each harness (used by both `ask` and `panel`)
+[claude]
+model = "claude-opus-5-5"
+effort = "high"
+
+[codex]
+model = "gpt-6.2-sol"
+effort = "high"
+
+[agy]
+model = "gemini-4-neon-high"
+
+# Optional: named panels (`multimodel panel @quick`)
+# [panels]
+# quick = ["claude", "codex"]
+
+# Optional: custom roles (`multimodel ask fast` or inside a panel)
+# [roles.fast]
+# harness = "claude"
+# model = "haiku"
+# effort = "low"
+# access = "read"
+```
+
+Run `multimodel config` to confirm the resolved panel, models, effort, and
+which harnesses are installed. Without a config file, `multimodel panel`
+defaults to `claude, codex, agy` using each CLI's own default model and
+read-only access.
+
+## Reviewing a Spec or Diff
+
+```sh
+# Spec review (independent 3-way panel)
+{ echo "Review this spec against the repo for gaps, wrong assumptions, and missing edge cases."; cat docs/work/my-feature/spec.md; } \
+  | multimodel panel --dir . --timeout 9m
+
+# Spec or architecture brainstorm with round-2 peer critique
+{ echo "Critique and improve this design:"; cat design.md; } \
+  | multimodel panel --cross --dir . --timeout 9m
+
+# Diff review
+{ echo "Review this diff against the repo for bugs and regressions."; git diff origin/main...HEAD; } \
+  | multimodel panel --dir . --timeout 9m
+```
+
+## Using with Claude Code
+
+The cleanest setup splits **how** (global, once) from **when** (per-project, optional):
+
+1. **Teach Claude *how* once** in `~/.claude/CLAUDE.md`:
+
+   ```markdown
+   ## multimodel
+   When asked to run a multimodel review, panel, or brainstorm (or when a project's `CLAUDE.local.md` requests one):
+   - Write a self-contained brief (problem, file paths/revision or diff base, acceptance/question; omit your own conclusion so panelists stay independent).
+   - Pipe it to `multimodel panel --dir . --timeout 9m` (add `--cross` for brainstorming or contested designs) with a 10-minute Bash timeout.
+   - If exit code is 124, collect unfinished panelists with `multimodel wait <agent>`. If exit code is 3, report which panelists answered and which failed.
+   - Verify every claimed finding against the actual code/spec, deduplicate, and present one consolidated report naming who answered.
+   ```
+
+   With that in place, you can trigger it on demand in **any** repo just by asking in chat:
+   - *"Review `docs/work/.../spec.md` with multimodel."*
+   - *"Review my current branch diff with multimodel."*
+   - *"Brainstorm approaches for X using multimodel `--cross`."*
+
+2. **Opt in automatically per project** by adding 2 lines to that repo's gitignored `CLAUDE.local.md`:
+
+   ```markdown
+   ## Local review checkpoints
+   - After writing or updating a spec, run a `multimodel` panel review against the repo before treating it as settled.
+   - After implementing a spec (locally or at a PR), run a `multimodel` panel review against the diff and spec before finalizing.
+   ```
+
+   Repos without `CLAUDE.local.md` stay untouched and never run extra models automatically.
+
 ## Commands
 
 ```text
-multimodel ask <role|harness> [--name N] [--dir D] [--access read|write] [--model M] [--effort E]
-               [--add-dir D]... [--schema F] [--timeout T] [-- harness flags]
-multimodel panel <target>[,<target>...] [--name N] [--dir D] [--access read|write]
+multimodel init [--force]               create ~/.config/multimodel/config.toml
+multimodel config                       show effective panel, models, roles, and harnesses
+multimodel panel [targets|@preset] [--name N] [--dir D] [--access read|write]
                  [--add-dir D]... [--schema F] [--timeout T] [--out-dir D] [--json]
                  [--cross] [--cross-prompt F]
-multimodel wait <name> [--timeout T]   wait for its running turn, then print its answer
-multimodel read <name>                 print its latest answer
-multimodel status [--json] [<name>]    working, idle or none; with no name, every agent
-multimodel stop <name>                 end its running turn
+multimodel ask <harness|role> [--name N] [--dir D] [--access read|write] [--model M] [--effort E]
+               [--add-dir D]... [--schema F] [--timeout T] [-- harness flags]
+multimodel wait <name> [--timeout T]    wait for its running turn, then print its answer
+multimodel read <name>                  print its latest answer
+multimodel status [--json] [<name>]     working, idle or none; with no name, every agent
+multimodel stop <name>                  end its running turn
 multimodel prune [--older-than 7d] [--all]  remove idle agents older than duration
-multimodel roles                       the roles in effect, and the harnesses not installed
 ```
 
 `--name` continues that agent's conversation, or makes it; without it a new
@@ -49,10 +136,11 @@ or access than it has, is refused. `--schema` is a JSON Schema file the
 answer must fit, turn by turn; the answer is then the object alone. The
 prompt goes on standard input only, and the harness's own flags after `--`.
 
-`multimodel panel` sends the same prompt to several roles or harnesses in
-parallel, naming each agent `<name>-<slot>` (or `<name>-<slot>-<n>` when a
-target is repeated). Each panelist is a regular multimodel agent, so
-`multimodel wait` collects a straggler, `multimodel ask --name <name>-<slot>`
+`multimodel panel` sends the same prompt to several harnesses or roles in
+parallel (defaulting to `panel` in `config.toml`, or `@preset` from `[panels]`,
+or a comma-separated list like `claude,codex`). Each panelist is a regular
+multimodel agent named `<name>-<slot>` (or `<name>-<slot>-<n>` for duplicates),
+so `multimodel wait` collects a straggler, `multimodel ask --name <name>-<slot>`
 follows up with one reviewer, and re-running `multimodel panel` with the same
 `--name` continues every conversation. Partial results are always printed (or
 written to `--out-dir` and formatted as JSON with `--json`).
@@ -71,21 +159,6 @@ said. 4: the agent is still working. 124: `--timeout` passed; the turn goes on,
 and `multimodel wait` takes it up. A turn is a process in a session of its own:
 it outlives a killed multimodel, and `multimodel stop` ends it. Two asks of one
 name at once never share a turn: the second is told the agent is working.
-
-## Roles
-
-Callers can name either a harness (`claude`, `codex`, `agy`) or a role. A line
-of `~/.config/multimodel/roles` (or `$MULTIMODEL_ROLES`) is a role:
-
-```text
-# <role> <harness> [model=M] [effort=E] [access=read|write]
-reviewer  codex  effort=high
-arbiter   agy    model=gemini-4-hydrogen-high
-builder   codex  access=write
-```
-
-Without the file, `reviewer` is codex and `arbiter` is agy. Access is read
-unless a role or `--access` says write.
 
 ## What each harness is given
 
