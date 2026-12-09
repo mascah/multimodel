@@ -27,10 +27,16 @@ const usage = `graft: one turn of a coding agent, headless, whatever its harness
         continues that agent's conversation, or makes it; without it a new
         agent is made and named on standard error. --schema is a JSON Schema
         file the answer must fit. All else is fixed when the agent is made.
+  graft panel <target>[,<target>...] [--name N] [--dir D] [--access read|write]
+              [--add-dir D]... [--schema F] [--timeout T] [--out-dir D] [--json]
+        Run one prompt on standard input across several roles or harnesses in
+        parallel, each as agent <name>-<slot>. Partial answers are still
+        reported when a reviewer fails or times out.
   graft wait <name> [--timeout T]   wait for its running turn, then print its answer
   graft read <name>                 print its latest answer
   graft status [--json] [<name>]    working, idle or none; with no name, every agent
   graft stop <name>                 end its running turn
+  graft prune [--older-than 7d] [--all]  remove idle agents older than duration
   graft roles                       the roles in effect, and the harnesses installed
 
 A role is a line of ~/.config/graft/roles (or $GRAFT_ROLES):
@@ -38,7 +44,7 @@ A role is a line of ~/.config/graft/roles (or $GRAFT_ROLES):
 Without the file, reviewer is codex and arbiter is agy. Harnesses: claude, codex, agy.
 Agents are kept under ~/.local/state/graft (or $GRAFT_STATE).
 
-Exit: 0 answered, 1 failed, 2 usage, 3 the turn ended with no answer,
+Exit: 0 answered, 1 failed, 2 usage, 3 no answer (or partial panel),
 4 the agent is still working, 124 timed out waiting (the turn goes on).
 `
 
@@ -57,7 +63,7 @@ var state = func() string {
 var nameOK = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func main() {
-	cmds := map[string]func([]string) int{"ask": ask, "wait": wait, "read": read, "status": status, "stop": stop, "roles": listRoles}
+	cmds := map[string]func([]string) int{"ask": ask, "panel": panel, "wait": wait, "read": read, "status": status, "stop": stop, "prune": prune, "roles": listRoles}
 	if len(os.Args) > 1 {
 		if f, ok := cmds[os.Args[1]]; ok {
 			os.Exit(f(os.Args[2:]))
@@ -137,6 +143,65 @@ func flagSet(name string) *flag.FlagSet {
 	return fs
 }
 
+// A name is one conversation: asking it as another role, or for another
+// folder or access than it has, is refused rather than quietly ignored.
+func checkTaken(a *agent, target, name, dirFlag, accessFlag, modelFlag, effortFlag string, addDirs, rest []string) (int, string) {
+	who := a.Role
+	if who == "" {
+		who = a.Harness
+	}
+	d, _ := filepath.Abs(dirFlag)
+	switch {
+	case a.running():
+		return 4, fmt.Sprintf("%s is still working; graft wait %s", name, name)
+	case target != who:
+		return 2, fmt.Sprintf("%s is a %s agent: ask it as %s, or use another name", name, who, who)
+	case dirFlag != "" && d != a.Dir, accessFlag != "" && accessFlag != a.Access, modelFlag != "" && modelFlag != a.Model, effortFlag != "" && effortFlag != a.Effort, len(addDirs)+len(rest) > 0:
+		return 2, fmt.Sprintf("%s exists, with %s access in %s: its folder, access, model, effort and flags are fixed, so leave those out or use another name", name, a.Access, a.Dir)
+	}
+	return 0, ""
+}
+
+func resolveNewAgent(target string, rs map[string]role, accessFlag, modelFlag, effortFlag, dirAbs string, addDirs, rest []string) (*agent, string) {
+	r, ok := rs[target]
+	if !ok {
+		if !slices.Contains(harnesses, target) {
+			return nil, fmt.Sprintf("%q is no role of %s and no harness (%s)", target, rolesFile(), strings.Join(harnesses, ", "))
+		}
+		r = role{Harness: target}
+	}
+	for _, o := range []struct{ to *string; from string }{{&r.Access, accessFlag}, {&r.Model, modelFlag}, {&r.Effort, effortFlag}} {
+		if o.from != "" {
+			*o.to = o.from
+		}
+	}
+	if r.Access == "" {
+		r.Access = "read"
+	}
+	if r.Access != "read" && r.Access != "write" {
+		return nil, fmt.Sprintf("access is read or write, not %q", r.Access)
+	}
+	if r.Harness == "codex" {
+		var split []string // --model=x as --model x, so a resume finds it
+		for _, f := range rest {
+			if k, v, ok := strings.Cut(f, "="); ok && codexValue[k] != "" {
+				split = append(split, k, v)
+				continue
+			}
+			if _, carried := codexValue[f]; strings.HasPrefix(f, "-") && !carried && !codexSwitch[f] {
+				fmt.Fprintf(os.Stderr, "graft: codex exec resume takes no %s: it holds for the first turn only\n", f)
+			}
+			split = append(split, f)
+		}
+		rest = split
+	}
+	a := &agent{Harness: r.Harness, Role: target, Access: r.Access, Model: r.Model, Effort: r.Effort, Dir: dirAbs, Args: append(flags(r, addDirs), rest...)}
+	if a.Harness == "claude" {
+		a.Session = uuid()
+	}
+	return a, ""
+}
+
 func ask(args []string) int {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return bad("ask: name a role or a harness first")
@@ -173,24 +238,14 @@ func ask(args []string) int {
 	if len(rest) > 0 && args[len(args)-len(rest)-1] != "--" {
 		return bad("ask: the prompt goes on standard input, and the harness's own flags after --: what is %q?", rest[0])
 	}
-	// A name is one conversation: asking it as another role, or for another
-	// folder or access than it has, is refused rather than quietly ignored.
 	taken := func(a *agent) int {
-		who := a.Role
-		if who == "" {
-			who = a.Harness
+		code, msg := checkTaken(a, args[0], *name, *dir, *access, *model, *effort, addDirs, rest)
+		if code == 4 {
+			fmt.Fprintf(os.Stderr, "graft: %s\n", msg)
+		} else if code != 0 {
+			return bad("ask: %s", msg)
 		}
-		d, _ := filepath.Abs(*dir)
-		switch {
-		case a.running():
-			fmt.Fprintf(os.Stderr, "graft: %s is still working; graft wait %s\n", *name, *name)
-			return 4
-		case args[0] != who:
-			return bad("ask: %s is a %s agent: ask it as %s, or use another name", *name, who, who)
-		case *dir != "" && d != a.Dir, *access != "" && *access != a.Access, *model != "" && *model != a.Model, *effort != "" && *effort != a.Effort, len(addDirs)+len(rest) > 0:
-			return bad("ask: %s exists, with %s access in %s: its folder, access, model, effort and flags are fixed, so leave those out or use another name", *name, a.Access, a.Dir)
-		}
-		return 0
+		return code
 	}
 	a := load(*name)
 	if a != nil {
@@ -202,24 +257,6 @@ func ask(args []string) int {
 		if err != nil {
 			return bad("%v", err)
 		}
-		r, ok := rs[args[0]]
-		if !ok {
-			if !slices.Contains(harnesses, args[0]) {
-				return bad("ask: %q is no role of %s and no harness (%s)", args[0], rolesFile(), strings.Join(harnesses, ", "))
-			}
-			r = role{Harness: args[0]}
-		}
-		for _, o := range []struct{ to, from *string }{{&r.Access, access}, {&r.Model, model}, {&r.Effort, effort}} {
-			if *o.from != "" {
-				*o.to = *o.from
-			}
-		}
-		if r.Access == "" {
-			r.Access = "read"
-		}
-		if r.Access != "read" && r.Access != "write" {
-			return bad("ask: access is read or write, not %q", r.Access)
-		}
 		d, err := filepath.Abs(*dir)
 		if st, e := os.Stat(d); err != nil || e != nil || !st.IsDir() {
 			return bad("ask: no folder %s", *dir)
@@ -227,23 +264,10 @@ func ask(args []string) int {
 		for i, x := range addDirs {
 			addDirs[i], _ = filepath.Abs(x)
 		}
-		if r.Harness == "codex" {
-			var split []string // --model=x as --model x, so a resume finds it
-			for _, f := range rest {
-				if k, v, ok := strings.Cut(f, "="); ok && codexValue[k] != "" {
-					split = append(split, k, v)
-					continue
-				}
-				if _, carried := codexValue[f]; strings.HasPrefix(f, "-") && !carried && !codexSwitch[f] {
-					fmt.Fprintf(os.Stderr, "graft: codex exec resume takes no %s: it holds for the first turn only\n", f)
-				}
-				split = append(split, f)
-			}
-			rest = split
-		}
-		a = &agent{Harness: r.Harness, Role: args[0], Access: r.Access, Model: r.Model, Effort: r.Effort, Dir: d, Args: append(flags(r, addDirs), rest...)}
-		if a.Harness == "claude" {
-			a.Session = uuid()
+		var msg string
+		a, msg = resolveNewAgent(args[0], rs, *access, *model, *effort, d, addDirs, rest)
+		if a == nil {
+			return bad("ask: %s", msg)
 		}
 	}
 	if _, err := exec.LookPath(a.Harness); err != nil {
@@ -267,7 +291,10 @@ func ask(args []string) int {
 		}
 		a = cur
 	}
-	return a.turn(*name, string(text), *schema, *timeout, unlock)
+	res := a.turn(*name, string(text), *schema, *timeout, unlock, func() {
+		fmt.Fprintf(os.Stderr, "graft: %s stopped at a command it may not run; asking it once to go on without\n", *name)
+	})
+	return printResult(res)
 }
 
 // The agent a command names, or graft's exit status when there is none.
@@ -294,10 +321,14 @@ func wait(args []string) int {
 		return 2
 	}
 	turn := a.Turn // the one running now, whatever is asked after it
-	for start := time.Now(); a.running(); {
+	var deadline time.Time
+	if *timeout > 0 {
+		deadline = time.Now().Add(*timeout)
+	}
+	for a.running() {
 		nap := 500 * time.Millisecond
-		if *timeout > 0 {
-			left := *timeout - time.Since(start)
+		if !deadline.IsZero() {
+			left := time.Until(deadline)
 			if left <= 0 {
 				fmt.Fprintf(os.Stderr, "graft: %s is still working after %s\n", name, *timeout)
 				return 124
@@ -306,8 +337,22 @@ func wait(args []string) int {
 		}
 		time.Sleep(nap)
 	}
-	load(name) // settles it
-	return a.report(name, turn)
+	if cur := load(name); cur != nil {
+		a = cur
+	}
+	res := a.outcome(name, turn)
+	if res.Code == 3 {
+		if nudged, ok := a.nudgeIfDenied(name, turn, deadline, func() {
+			fmt.Fprintf(os.Stderr, "graft: %s stopped at a command it may not run; asking it once to go on without\n", name)
+		}); ok {
+			if nudged.Code == 0 || nudged.Code == 3 {
+				res = a.outcome(name, nudged.Turn)
+			} else {
+				res = nudged
+			}
+		}
+	}
+	return printResult(res)
 }
 
 func read(args []string) int {

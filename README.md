@@ -8,6 +8,7 @@ next turn continues it.
 ```sh
 git diff HEAD | graft ask reviewer --name r1        # a role, here Codex, read-only
 echo "and the second finding?" | graft ask reviewer --name r1    # the same conversation
+graft panel claude,codex,agy --timeout 9m < brief.md             # three independent reviews at once
 graft ask agy --access write --dir ../worktree < task.md         # a harness by name, writing
 ```
 
@@ -29,10 +30,13 @@ go build -o ~/.local/bin/graft .
 ```text
 graft ask <role|harness> [--name N] [--dir D] [--access read|write] [--model M] [--effort E]
           [--add-dir D]... [--schema F] [--timeout T] [-- harness flags]
+graft panel <target>[,<target>...] [--name N] [--dir D] [--access read|write]
+            [--add-dir D]... [--schema F] [--timeout T] [--out-dir D] [--json]
 graft wait <name> [--timeout T]   wait for its running turn, then print its answer
 graft read <name>                 print its latest answer
 graft status [--json] [<name>]    working, idle or none; with no name, every agent
 graft stop <name>                 end its running turn
+graft prune [--older-than 7d] [--all]  remove idle agents older than duration
 graft roles                       the roles in effect, and the harnesses not installed
 ```
 
@@ -45,12 +49,21 @@ or access than it has, is refused. `--schema` is a JSON Schema file the
 answer must fit, turn by turn; the answer is then the object alone. The
 prompt goes on standard input only, and the harness's own flags after `--`.
 
-Exit 0: answered. 1: failed. 2: usage. 3: the turn ended with no answer, as
-at a usage limit, and standard error says what the harness said. 4: the agent
-is still working. 124: `--timeout` passed; the turn goes on, and `graft wait`
-takes it up. A turn is a process in a session of its own: it outlives a
-killed graft, and `graft stop` ends it. Two asks of one name at once never
-share a turn: the second is told the agent is working.
+`graft panel` sends the same prompt to several roles or harnesses in parallel,
+naming each agent `<name>-<slot>` (or `<name>-<slot>-<n>` when a target is
+repeated). Each panelist is a regular graft agent, so `graft wait` collects a
+straggler, `graft ask --name <name>-<slot>` follows up with one reviewer, and
+re-running `graft panel` with the same `--name` continues every conversation.
+Partial results are always printed (or written to `--out-dir` and formatted as
+JSON with `--json`).
+
+Exit 0: answered (all panelists for `panel`). 1: failed. 2: usage. 3: the turn
+ended with no answer, as at a usage limit (or a partial `panel` where some
+reviewers answered and others failed), and standard error says what the harness
+said. 4: the agent is still working. 124: `--timeout` passed; the turn goes on,
+and `graft wait` takes it up. A turn is a process in a session of its own: it
+outlives a killed graft, and `graft stop` ends it. Two asks of one name at once
+never share a turn: the second is told the agent is working.
 
 ## Roles
 
@@ -72,7 +85,7 @@ unless a role or `--access` says write.
 | | claude | codex | agy |
 | --- | --- | --- | --- |
 | A turn | `-p --output-format stream-json --verbose` | `exec --json -o <n>.last -` | `--output-format json` |
-| Read access | `--restricted --tools Read,Grep,Glob --strict-mcp-config` | `-s read-only` | `--mode plan --sandbox`, and a short list of commands |
+| Read access | `--restricted --tools Read,Grep,Glob,Bash --permission-mode dontAsk --permission-prompts none --allowedTools <read+git> --strict-mcp-config` | `-s read-only` | `--mode plan --sandbox`, and a short list of commands |
 | Write access | `--permission-mode auto` | `-s workspace-write` | `--mode auto` |
 | Continue | `--resume <session>` | `exec resume <thread>`, the sandbox and folders as `-c` | `--conversation <id>` |
 | Schema | `--json-schema <text>` | `--output-schema <file>` | `--json-schema <file>` |
@@ -88,13 +101,19 @@ Seen on 2026-12-05 with Claude Code 2.1.337, codex-cli 0.172.0 and agy 1.5.25:
   not run. With read access graft allows it `git diff`, `log`, `show`,
   `status` and `blame`, `ls`, `cat`, `head`, `tail`, `wc`, `rg` and `grep`,
   and when it stops at another, tells it so once in the same conversation
-  and gives that turn's answer. Its sandbox reads nothing outside the
-  folder, so a Git config that includes a file from your home fails there.
+  (including when recovered via `graft wait`) and gives that turn's answer.
+  Its sandbox reads nothing outside the folder, so graft sets
+  `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` on read-only agy
+  turns so a `~/.gitconfig` that includes files from `$HOME` does not break
+  `git` commands.
 - agy repeats an earlier turn's structured object on later turns that gave no
   schema, so graft reads it only for a turn that did. With a schema its text
   is prose and then the object; graft answers with the object.
-- Claude's read access is its restricted mode with the three reading tools:
-  no shell, no user settings, hooks or plugins, no MCP servers.
+- Claude's read access is its restricted mode with the three reading tools
+  plus read-only `git` commands (`diff`, `log`, `show`, `status`, `blame`,
+  `rev-parse`, `ls-files`) under `--permission-mode dontAsk` and
+  `--permission-prompts none`: no other shell commands, no user settings,
+  hooks or plugins, and no MCP servers.
 - Codex's `resume` takes `-s`, `--add-dir`, `-c` and `-m` again (the first
   two as config) and a few switches; graft says so when another flag is
   given, which then holds for the first turn only.

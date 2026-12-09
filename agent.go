@@ -108,43 +108,80 @@ func (a *agent) settle(name string) {
 // the ones it may run. It is told so once, in the same conversation.
 const agyNudge = "The shell command you tried is not available: this session is read-only and unattended, and a command outside its list ends your turn. Go on without it. Read and search with your file tools, or with only these commands: git diff, git log, git show, git status, git blame, ls, cat, head, tail, wc, rg, grep. Then give your whole answer to the request before this message."
 
-// Asks the agent once and prints its answer. unlock ends the caller's hold
-// on the agent, once the turn is recorded. Returns graft's exit status.
-func (a *agent) turn(name, text, schema string, timeout time.Duration, unlock func()) int {
+// The result of one turn, without writing to standard output or error so
+// concurrent callers (such as graft panel) can format results cleanly.
+type turnResult struct {
+	Code   int    // 0 answered, 1 failed to start, 3 no answer, 124 timed out
+	Turn   int    // the turn number reported
+	Answer string // the harness's answer when Code == 0
+	Schema bool   // true when the turn requested --schema
+	Err    string // diagnostic text when Code != 0
+}
+
+// Asks the agent once and returns its result. unlock ends the caller's hold
+// on the agent, once the turn is recorded.
+func (a *agent) turn(name, text, schema string, timeout time.Duration, unlock func(), onNudge func()) turnResult {
 	var deadline time.Time // for the whole ask, a second try included
 	if timeout > 0 {
 		deadline = time.Now().Add(timeout)
 	}
-	code := a.run(name, text, schema, deadline, unlock)
-	if code == 3 && a.Harness == "agy" && a.Access != "write" && strings.Contains(cat(fmt.Sprintf("%s/%d.out", dirOf(name), a.Turn)), `"denied_actions"`) {
-		fmt.Fprintf(os.Stderr, "graft: %s stopped at a command it may not run; asking it once to go on without\n", name)
-		unlock = lock(name)
-		if cur := stored(name); cur == nil || cur.Turn != a.Turn || cur.PID > 0 {
-			unlock() // somebody else has asked it since
-		} else {
-			code = a.run(name, agyNudge, schema, deadline, unlock)
+	res := a.run(name, text, schema, deadline, unlock)
+	if res.Code == 3 {
+		if nudged, ok := a.nudgeIfDenied(name, res.Turn, deadline, onNudge); ok {
+			res = nudged
 		}
 	}
-	if code == 0 || code == 3 {
-		return a.report(name, a.Turn)
+	if res.Code == 0 || res.Code == 3 {
+		return a.outcome(name, res.Turn)
 	}
-	return code
+	return res
+}
+
+// If an agy read-only turn ended with denied_actions (and wasn't itself already
+// a nudge), asks it once in the same conversation to continue without the command.
+func (a *agent) nudgeIfDenied(name string, turn int, deadline time.Time, onNudge func()) (turnResult, bool) {
+	if a.Harness != "agy" || a.Access == "write" || turn <= 0 {
+		return turnResult{}, false
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return turnResult{}, false
+	}
+	p := fmt.Sprintf("%s/%d", dirOf(name), turn)
+	if cat(p+".prompt") == agyNudge || !strings.Contains(cat(p+".out"), `"denied_actions"`) {
+		return turnResult{}, false
+	}
+	unlock := lock(name)
+	cur := stored(name)
+	if cur == nil || cur.Turn != turn || cur.PID > 0 {
+		unlock() // somebody else has asked it since
+		return turnResult{}, false
+	}
+	if onNudge != nil {
+		onNudge()
+	}
+	*a = *cur
+	schema := ""
+	if cat(p+".schema") != "" {
+		schema = p + ".schema"
+	}
+	return a.run(name, agyNudge, schema, deadline, unlock), true
 }
 
 // One turn: the prompt written beside the agent, its process started and
 // recorded before graft waits for it. A wait that times out leaves the turn
 // running. 0 is an answer, 3 none, 1 a harness that did not start, 124 a
 // turn still running.
-func (a *agent) run(name, text, schema string, deadline time.Time, unlock func()) int {
+func (a *agent) run(name, text, schema string, deadline time.Time, unlock func()) turnResult {
 	defer unlock()
 	a.Turn++
-	p := fmt.Sprintf("%s/%d", dirOf(name), a.Turn)
+	turn := a.Turn
+	p := fmt.Sprintf("%s/%d", dirOf(name), turn)
 	must(os.WriteFile(p+".prompt", []byte(text), 0o600))
 	if schema != "" { // kept beside the turn: it says how to read the answer
 		must(os.WriteFile(p+".schema", []byte(cat(schema)), 0o600))
 		schema = p + ".schema"
 	}
-	resume := a.Turn > 1
+	resume := turn > 1
 	for try := 0; ; try++ {
 		c, err := a.command(name, p, schema, resume)
 		if err == nil {
@@ -155,8 +192,7 @@ func (a *agent) run(name, text, schema string, deadline time.Time, unlock func()
 		}
 		if err != nil {
 			a.Turn--
-			fmt.Fprintf(os.Stderr, "graft: %s did not start: %v\n", a.Harness, err)
-			return 1
+			return turnResult{Code: 1, Turn: turn, Err: fmt.Sprintf("%s did not start: %v", a.Harness, err)}
 		}
 		a.PID, a.Began = c.Process.Pid, began(c.Process.Pid)
 		a.save(name)
@@ -169,8 +205,7 @@ func (a *agent) run(name, text, schema string, deadline time.Time, unlock func()
 		}
 		select {
 		case <-late:
-			fmt.Fprintf(os.Stderr, "graft: %s is still working; graft wait %s\n", name, name)
-			return 124
+			return turnResult{Code: 124, Turn: turn, Err: fmt.Sprintf("%s is still working; graft wait %s", name, name)}
 		case err = <-done:
 		}
 		// A Claude session is made by its first turn: a first turn killed
@@ -179,25 +214,25 @@ func (a *agent) run(name, text, schema string, deadline time.Time, unlock func()
 			(strings.Contains(e, "is already in use") || strings.Contains(e, "No conversation found")) {
 			resume = !resume
 			unlock = lock(name) // the second try is recorded as the first was
-			if cur := stored(name); cur == nil || cur.Turn != a.Turn {
+			if cur := stored(name); cur == nil || cur.Turn != turn {
 				unlock()
-				return 3 // somebody else has asked it since
+				return turnResult{Code: 3, Turn: turn} // somebody else has asked it since
 			}
 			continue
 		}
 		break
 	}
 	unlock = lock(name)
-	if cur := stored(name); cur != nil && cur.Turn == a.Turn && cur.PID == a.PID {
+	if cur := stored(name); cur != nil && cur.Turn == turn && cur.PID == a.PID {
 		a.settle(name)
 	} else if cur != nil {
 		*a = *cur // settled, or asked again, by another graft meanwhile
 	}
 	unlock()
 	if _, ok := answer(a.Harness, p); ok {
-		return 0
+		return turnResult{Code: 0, Turn: turn}
 	}
-	return 3
+	return turnResult{Code: 3, Turn: turn}
 }
 
 // The turn's process: the harness in the agent's folder, in a session of its
@@ -211,32 +246,59 @@ func (a *agent) command(name, p, schema string, resume bool) (*exec.Cmd, error) 
 	}
 	o, err := os.OpenFile(p+".out", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
+		in.Close()
 		return nil, err
 	}
 	e, err := os.OpenFile(p+".err", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
+		in.Close()
+		o.Close()
 		return nil, err
 	}
 	c.Stdin, c.Stdout, c.Stderr = in, o, e
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	c.Env = append(os.Environ(), "GRAFT_AGENT="+name)
+	if a.Harness == "agy" && a.Access != "write" {
+		// agy's sandbox cannot read files in $HOME included from ~/.gitconfig.
+		c.Env = append(c.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	}
 	return c, nil
 }
 
-// Prints what turn n answered; with no answer, says why on standard error.
-func (a *agent) report(name string, n int) int {
+// Reads what turn n answered, or why it had no answer.
+func (a *agent) outcome(name string, n int) turnResult {
 	p := fmt.Sprintf("%s/%d", dirOf(name), n)
+	hasSchema := cat(p+".schema") != ""
 	s, ok := answer(a.Harness, p)
 	if ok {
-		fmt.Println(strings.TrimRight(s, "\n"))
-		return 0
+		return turnResult{Code: 0, Turn: n, Answer: strings.TrimRight(s, "\n"), Schema: hasSchema}
 	}
 	if s == "" {
 		s = cat(p + ".err")
 		s = s[max(0, len(s)-2000):]
 	}
-	fmt.Fprintf(os.Stderr, "graft: %s's turn %d ended with no answer (%s.out, %s.err)\n%s\n", name, n, p, p, strings.TrimSpace(s))
-	return 3
+	msg := fmt.Sprintf("%s's turn %d ended with no answer (%s.out, %s.err)", name, n, p, p)
+	if s = strings.TrimSpace(s); s != "" {
+		msg += "\n" + s
+	}
+	return turnResult{Code: 3, Turn: n, Schema: hasSchema, Err: msg}
+}
+
+// Prints a turn result and returns graft's exit status.
+func printResult(r turnResult) int {
+	if r.Code == 0 {
+		fmt.Println(r.Answer)
+		return 0
+	}
+	if r.Err != "" {
+		fmt.Fprintf(os.Stderr, "graft: %s\n", r.Err)
+	}
+	return r.Code
+}
+
+// Prints what turn n answered; with no answer, says why on standard error.
+func (a *agent) report(name string, n int) int {
+	return printResult(a.outcome(name, n))
 }
 
 func uuid() string {

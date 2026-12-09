@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,23 +19,33 @@ var bin string
 const fakes = `#!/bin/sh
 h=$(basename "$0")
 echo "$h $*" >> "$FAKE_LOG"
+[ -n "$FAKE_ENV_LOG" ] && echo "$h GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM=$GIT_CONFIG_NOSYSTEM" >> "$FAKE_ENV_LOG"
 p=$(cat)
 [ -n "$FAKE_SLEEP" ] && sleep "$FAKE_SLEEP"
+[ -n "$FAKE_SLEEP_HARNESS" ] && [ "$FAKE_SLEEP_HARNESS" = "$h" ] && sleep "${FAKE_SLEEP_FOR:-2}"
 case $h in
 claude)
   so=; case "$*" in *--json-schema*) [ -z "$FAKE_NOSTRUCT" ] && so=',"structured_output":{"a":9007199254740993}';; esac
-  if [ -n "$FAKE_SILENT" ]; then echo '{"type":"result","is_error":true,"result":"usage limit reached"}'
+  if [ -n "$FAKE_SILENT" ] || [ "$FAKE_FAIL_HARNESS" = "claude" ]; then echo '{"type":"result","is_error":true,"result":"usage limit reached"}'
   else echo '{"type":"system"}'; echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"claude heard $p\"$so}"; echo '{"type":"system","subtype":"task_notification"}'; fi ;;
 agy)
-  if [ -n "$FAKE_SILENT" ]; then echo '{"conversation_id":"c-1","status":"ERROR","response":""}'
+  if [ -n "$FAKE_SILENT" ] || [ "$FAKE_FAIL_HARNESS" = "agy" ]; then echo '{"conversation_id":"c-1","status":"ERROR","response":""}'
   elif [ -n "$FAKE_DENY" ] && ! grep -q conversation "$FAKE_LOG.deny" 2>/dev/null; then echo conversation > "$FAKE_LOG.deny"; echo '{"conversation_id":"c-1","status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]}'
+  elif [ -n "$FAKE_PRETTY" ]; then printf '{\n  "conversation_id": "c-pretty",\n  "status": "SUCCESS",\n  "response": "agy pretty %s"\n}\n' "$p"
+  elif [ -n "$FAKE_TRAILING" ]; then echo "{\"conversation_id\":\"c-trail\",\"status\":\"SUCCESS\",\"response\":\"agy trail $p\"}"; echo "trailing warning line"
   elif [ -n "$FAKE_PROSE" ]; then echo '{"conversation_id":"c-1","status":"SUCCESS","response":"Prose first. {\"a\":1}","structured_output":{"a":1}}'
-  else echo "{\"conversation_id\":\"c-1\",\"status\":\"SUCCESS\",\"response\":\"agy heard $p\"}"; fi ;;
+  else
+    so=; case "$*" in *--json-schema*) so=',"structured_output":{"a":2}';; esac
+    echo "{\"conversation_id\":\"c-1\",\"status\":\"SUCCESS\",\"response\":\"agy heard $p\"$so}"
+  fi ;;
 codex)
   out=; prev=; for a in "$@"; do [ "$prev" = "-o" ] && out=$a; prev=$a; done
   echo '{"type":"thread.started","thread_id":"t-1"}'
-  if [ -n "$FAKE_SILENT" ]; then echo '{"type":"turn.failed","error":{"message":"usage limit reached"}}'
-  else printf 'codex heard %s' "$p" > "$out"; echo '{"type":"turn.completed"}'; fi ;;
+  if [ -n "$FAKE_SILENT" ] || [ "$FAKE_FAIL_HARNESS" = "codex" ]; then echo '{"type":"turn.failed","error":{"message":"usage limit reached"}}'
+  else
+    case "$*" in *--output-schema*) printf '{"a":3}' > "$out";; *) printf 'codex heard %s' "$p" > "$out";; esac
+    echo '{"type":"turn.completed"}'
+  fi ;;
 esac
 `
 
@@ -108,9 +120,12 @@ func has(s string, subs ...string) bool {
 
 func TestTurns(t *testing.T) {
 	for h, w := range map[string]struct{ first, again []string }{
-		"claude": {[]string{"-p --output-format stream-json --verbose --session-id ", "--restricted --tools Read,Grep,Glob --strict-mcp-config"}, []string{"--resume ", "--restricted --tools Read,Grep,Glob --strict-mcp-config"}},
-		"codex":  {[]string{"codex exec -s read-only --skip-git-repo-check --json -o ", "/1.last -"}, []string{`codex exec resume t-1 -c sandbox_mode="read-only" --skip-git-repo-check --json -o `, "/2.last -"}},
-		"agy":    {[]string{"agy --output-format json --mode plan --sandbox --settings {", "command(git diff)"}, []string{"agy --output-format json --conversation c-1 --mode plan --sandbox --settings {"}},
+		"claude": {
+			[]string{"-p --output-format stream-json --verbose --session-id ", "--restricted --tools Read,Grep,Glob,Bash --permission-mode dontAsk --permission-prompts none --allowedTools Read,Grep,Glob,Bash(git diff *)", "--strict-mcp-config"},
+			[]string{"--resume ", "--restricted --tools Read,Grep,Glob,Bash --permission-mode dontAsk --permission-prompts none --allowedTools Read,Grep,Glob,Bash(git diff *)", "--strict-mcp-config"},
+		},
+		"codex": {[]string{"codex exec -s read-only --skip-git-repo-check --json -o ", "/1.last -"}, []string{`codex exec resume t-1 -c sandbox_mode="read-only" --skip-git-repo-check --json -o `, "/2.last -"}},
+		"agy":   {[]string{"agy --output-format json --mode plan --sandbox --settings {", "command(git diff)"}, []string{"agy --output-format json --conversation c-1 --mode plan --sandbox --settings {"}},
 	} {
 		t.Run(h, func(t *testing.T) {
 			s := scene(t)
@@ -241,4 +256,150 @@ func TestWorkingAgent(t *testing.T) {
 	s.want("leaving the agent idle", out == "idle")
 	out, _, _ = s.graft("", "status")
 	s.want("status with no name lists every agent", has(out, "a\tidle\tcodex\tturn 2", "b\tidle\tagy\tturn 1"))
+}
+
+func TestAgyFixes(t *testing.T) {
+	s := scene(t)
+	envLog := s.dir + "/env.log"
+	s.env = append(s.env, "FAKE_ENV_LOG="+envLog)
+
+	// agy read-only isolates git config; write access does not.
+	_, _, code := s.graft("hi", "ask", "agy", "--name", "ar")
+	s.want("agy read succeeds", code == 0)
+	_, _, code = s.graft("hi", "ask", "agy", "--name", "aw", "--access", "write")
+	s.want("agy write succeeds", code == 0)
+	envLines := strings.Split(strings.TrimSpace(cat(envLog)), "\n")
+	s.want("agy read sets GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1",
+		len(envLines) >= 2 && has(envLines[0], "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1") && !has(envLines[1], "GIT_CONFIG_GLOBAL=/dev/null"))
+
+	// Pretty-printed multi-line JSON and trailing log lines both parse cleanly.
+	s.env = append(s.env, "FAKE_PRETTY=1")
+	out, _, code := s.graft("one", "ask", "agy", "--name", "ap")
+	s.want("pretty-printed JSON parses", code == 0 && out == "agy pretty one")
+	out, _, code = s.graft("two", "ask", "agy", "--name", "ap")
+	s.want("and its conversation_id is resumed", code == 0 && has(cat(s.dir+"/log"), "--conversation c-pretty"))
+
+	s.env = append(s.env, "FAKE_PRETTY=", "FAKE_TRAILING=1")
+	out, _, code = s.graft("one", "ask", "agy", "--name", "at")
+	s.want("trailing non-JSON line does not break parsing", code == 0 && out == "agy trail one")
+	_, _, code = s.graft("two", "ask", "agy", "--name", "at")
+	s.want("and conversation_id is still resumed", code == 0 && has(cat(s.dir+"/log"), "--conversation c-trail"))
+
+	// agy denied_actions nudge also fires when wait follows a timeout, preserving schema.
+	s2 := scene(t)
+	schema := s2.dir + "/s.json"
+	os.WriteFile(schema, []byte(`{"type":"object"}`), 0o644)
+	s2.env = append(s2.env, "FAKE_SLEEP=1", "FAKE_DENY=1")
+	_, _, code = s2.graft("review", "ask", "agy", "--name", "dw", "--schema", "s.json", "--timeout", "200ms")
+	s2.want("slow agy times out with 124", code == 124)
+	out, errb, code := s2.graft("", "wait", "dw")
+	s2.want("wait recovers from denied_actions with one nudge and preserves schema",
+		code == 0 && out == `{"a":2}` && has(errb, "asking it once") && cat(s2.dir+"/state/agents/dw/2.schema") != "")
+}
+
+func TestPanel(t *testing.T) {
+	// Concurrent 3-way run finishes in ~1x sleep time, not 3x.
+	s := scene(t)
+	s.env = append(s.env, "FAKE_SLEEP=1")
+	start := time.Now()
+	out, errb, code := s.graft("check this", "panel", "claude,codex,agy")
+	elapsed := time.Since(start)
+	s.want("3-way panel succeeds concurrently", code == 0 && elapsed < 2500*time.Millisecond)
+	s.want("auto-generated panel name printed to stderr", has(errb, "graft: panel panel-"))
+	s.want("output has all three sections in order",
+		has(out, "=== claude (harness=claude", "claude heard check this",
+			"=== codex (harness=codex", "codex heard check this",
+			"=== agy (harness=agy", "agy heard check this"))
+
+	// --json + --schema + --out-dir + panel resume + single-agent follow-up.
+	s = scene(t)
+	schema := s.dir + "/s.json"
+	os.WriteFile(schema, []byte(`{"type":"object"}`), 0o644)
+	outDir := s.dir + "/out"
+	out, _, code = s.graft("spec v1", "panel", "claude,codex,agy", "--name", "spec1", "--schema", "s.json", "--out-dir", outDir, "--json")
+	s.want("json panel with schema exits 0", code == 0)
+	var m panelManifest
+	s.want("stdout is valid panel JSON", json.Unmarshal([]byte(out), &m) == nil && m.Panel == "spec1" && len(m.Results) == 3)
+	compact := func(raw json.RawMessage) string {
+		var buf bytes.Buffer
+		json.Compact(&buf, raw)
+		return buf.String()
+	}
+	s.want("structured outputs and out-dir files populated",
+		compact(m.Results[0].Structured) == `{"a":9007199254740993}` &&
+			compact(m.Results[1].Structured) == `{"a":3}` &&
+			compact(m.Results[2].Structured) == `{"a":2}` &&
+			cat(filepath.Join(outDir, "claude.json")) == "{\"a\":9007199254740993}\n" &&
+			cat(filepath.Join(outDir, "panel.json")) != "")
+
+	// Round 2 on the same panel name resumes each agent; single-agent follow-up also works.
+	out, _, code = s.graft("spec v2", "panel", "claude,codex", "--name", "spec1")
+	s.want("round 2 resumes panel agents", code == 0 && has(out, "claude heard spec v2", "codex heard spec v2"))
+	out, _, code = s.graft("follow up", "ask", "codex", "--name", "spec1-codex")
+	s.want("single agent follow-up works on a panelist", code == 0 && out == "codex heard follow up")
+
+	// Duplicate targets get disambiguated slots.
+	out, _, code = s.graft("dup", "panel", "claude,claude", "--name", "d1", "--json")
+	var dm panelManifest
+	s.want("duplicate targets get numbered slots",
+		code == 0 && json.Unmarshal([]byte(out), &dm) == nil &&
+			len(dm.Results) == 2 && dm.Results[0].Agent == "d1-claude-1" && dm.Results[1].Agent == "d1-claude-2")
+
+	// Partial failure exits 3 while still returning the other answers.
+	s = scene(t)
+	s.env = append(s.env, "FAKE_FAIL_HARNESS=agy")
+	out, _, code = s.graft("diff", "panel", "claude,codex,agy", "--name", "p1", "--json")
+	var pm panelManifest
+	s.want("partial failure exits 3 with good answers preserved",
+		code == 3 && json.Unmarshal([]byte(out), &pm) == nil &&
+			pm.Results[0].Status == "ok" && pm.Results[1].Status == "ok" && pm.Results[2].Status == "no_answer" && pm.Results[2].Exit == 3)
+
+	// Partial timeout exits 124 while returning fast answers and letting wait collect the slow one.
+	s = scene(t)
+	s.env = append(s.env, "FAKE_SLEEP_HARNESS=codex", "FAKE_SLEEP_FOR=2")
+	out, _, code = s.graft("slow diff", "panel", "claude,codex", "--name", "pt", "--timeout", "300ms", "--json")
+	var tm panelManifest
+	s.want("partial timeout exits 124 with fast answer and slow status=timeout",
+		code == 124 && json.Unmarshal([]byte(out), &tm) == nil &&
+			tm.Results[0].Status == "ok" && tm.Results[1].Status == "timeout" && tm.Results[1].Exit == 124)
+	out, _, code = s.graft("", "wait", "pt-codex")
+	s.want("graft wait collects the timed-out panelist", code == 0 && out == "codex heard slow diff")
+
+	// Usage errors exit 2 without starting any harness.
+	s = scene(t)
+	_, _, code = s.graft("x", "panel", "claude,nobody")
+	s.want("unknown target exits 2 and runs nothing", code == 2 && cat(s.dir+"/log") == "")
+	_, _, code = s.graft("", "panel", "claude,codex")
+	s.want("empty prompt exits 2", code == 2 && cat(s.dir+"/log") == "")
+}
+
+func TestPrune(t *testing.T) {
+	s := scene(t)
+	s.graft("old", "ask", "codex", "--name", "old1")
+	s.graft("fresh", "ask", "codex", "--name", "fresh1")
+
+	// Backdate old1's agent.json by 10 days.
+	tenDaysAgo := time.Now().Add(-10 * 24 * time.Hour)
+	os.Chtimes(s.dir+"/state/agents/old1/agent.json", tenDaysAgo, tenDaysAgo)
+
+	// Start a running agent and backdate it too — prune must never delete a working agent.
+	s.env = append(s.env, "FAKE_SLEEP=30")
+	s.graft("busy", "ask", "agy", "--name", "busy1", "--timeout", "200ms")
+	os.Chtimes(s.dir+"/state/agents/busy1/agent.json", tenDaysAgo, tenDaysAgo)
+
+	out, _, code := s.graft("", "prune", "--older-than", "7d")
+	s.want("prune removes only old idle agents", code == 0 && out == "old1")
+	_, errOld := os.Stat(s.dir + "/state/agents/old1")
+	_, errFresh := os.Stat(s.dir + "/state/agents/fresh1")
+	_, errBusy := os.Stat(s.dir + "/state/agents/busy1")
+	s.want("old1 gone, fresh1 and busy1 kept", os.IsNotExist(errOld) && errFresh == nil && errBusy == nil)
+
+	out, _, code = s.graft("", "prune", "--all")
+	s.want("prune --all removes remaining idle agent but keeps busy1", code == 0 && out == "fresh1")
+	_, errBusy = os.Stat(s.dir + "/state/agents/busy1")
+	s.want("busy1 still kept", errBusy == nil)
+
+	s.graft("", "stop", "busy1")
+	out, _, code = s.graft("", "prune", "--all")
+	s.want("stopped agent is now pruned by --all", code == 0 && out == "busy1")
 }

@@ -11,13 +11,17 @@ import (
 // checked against the CLI itself; the README says what was seen.
 var harnesses = []string{"claude", "codex", "agy"}
 
+// The read-only tools and git commands Claude may run with read access.
+const claudeReads = "Read,Grep,Glob,Bash(git diff *),Bash(git diff),Bash(git log *),Bash(git log),Bash(git show *),Bash(git show),Bash(git status *),Bash(git status),Bash(git blame *),Bash(git rev-parse *),Bash(git ls-files *),Bash(git ls-files)"
+
 // The shell commands agy may run with read access. Any other ends its turn.
 const agyReads = `{"permissions":{"allow":["command(git diff)","command(git log)","command(git show)","command(git status)","command(git blame)","command(ls)","command(cat)","command(head)","command(tail)","command(wc)","command(rg)","command(grep)"]}}`
 
 // The flags an agent keeps for all its turns. Read access is the harness's
-// own enforced kind: Claude restricted to its reading tools, with no user
-// settings, hooks or MCP servers; Codex's read-only sandbox; agy's plan mode,
-// which refuses edits, in its terminal sandbox with a short list of commands.
+// own enforced kind: Claude restricted to its reading tools and read-only
+// git commands (with no user settings, hooks or MCP servers); Codex's
+// read-only sandbox; agy's plan mode, which refuses edits, in its terminal
+// sandbox with a short list of commands.
 func flags(r role, addDirs []string) []string {
 	var f []string
 	write := r.Access == "write"
@@ -26,7 +30,7 @@ func flags(r role, addDirs []string) []string {
 		if write {
 			f = append(f, "--permission-mode", "auto")
 		} else {
-			f = append(f, "--restricted", "--tools", "Read,Grep,Glob", "--strict-mcp-config")
+			f = append(f, "--restricted", "--tools", "Read,Grep,Glob,Bash", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--allowedTools", claudeReads, "--strict-mcp-config")
 		}
 		if r.Model != "" {
 			f = append(f, "--model", r.Model)
@@ -145,7 +149,7 @@ func session(harness, out string) string {
 	case "codex":
 		s = parse(lastEvent(out, "thread.started"))["thread_id"]
 	case "agy":
-		s = parse(lastEvent(out, ""))["conversation_id"]
+		s = parse(agyJSON(out))["conversation_id"]
 	}
 	id, _ := s.(string)
 	return id
@@ -180,10 +184,11 @@ func answer(harness, p string) (string, bool) {
 		json.Unmarshal([]byte(lastEvent(out, "result")), &x)
 		text, ok = x.Result, x.Type == "result" && !x.IsError
 	} else {
-		json.Unmarshal([]byte(lastEvent(out, "")), &x)
+		raw := agyJSON(out)
+		json.Unmarshal([]byte(raw), &x)
 		text, ok = x.Response, x.Status == "SUCCESS"
 		if !ok && text == "" {
-			text = lastEvent(out, "") // what agy said of its failure
+			text = raw // what agy said of its failure
 		}
 	}
 	if cat(p+".schema") != "" {
@@ -204,4 +209,20 @@ func lastEvent(out, typ string) string {
 		}
 	}
 	return ""
+}
+
+// agy's JSON response: the whole output if it is one JSON object (including
+// pretty-printed JSON), otherwise the last line that parses as a JSON object.
+func agyJSON(out string) string {
+	trimmed := strings.TrimSpace(out)
+	if parse(trimmed) != nil {
+		return trimmed
+	}
+	ls := strings.Split(trimmed, "\n")
+	for i := len(ls) - 1; i >= 0; i-- {
+		if parse(ls[i]) != nil {
+			return ls[i]
+		}
+	}
+	return lastEvent(out, "")
 }
