@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -41,6 +42,7 @@ const usage = `multimodel: run coding agents headless across Claude Code, Codex 
   multimodel status [--json] [<name>]     working, idle or none; with no name, every agent
   multimodel stop <name>                  end its running turn
   multimodel prune [--older-than 7d] [--all]  remove idle agents older than duration
+  multimodel version                      print multimodel's version
 
 Config: ~/.config/multimodel/config.toml (or $MULTIMODEL_CONFIG).
 State:  ~/.local/state/multimodel (or $MULTIMODEL_STATE).
@@ -61,19 +63,23 @@ var state = func() string {
 	return s
 }()
 
+// version is set by the release build with -ldflags -X.
+var version string
+
 var nameOK = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func main() {
 	cmds := map[string]func([]string) int{
-		"init":   initConfig,
-		"config": showConfig,
-		"panel":  panel,
-		"ask":    ask,
-		"wait":   wait,
-		"read":   read,
-		"status": status,
-		"stop":   stop,
-		"prune":  prune,
+		"init":    initConfig,
+		"config":  showConfig,
+		"panel":   panel,
+		"ask":     ask,
+		"wait":    wait,
+		"read":    read,
+		"status":  status,
+		"stop":    stop,
+		"prune":   prune,
+		"version": printVersion,
 	}
 	if len(os.Args) > 1 {
 		if f, ok := cmds[os.Args[1]]; ok {
@@ -91,6 +97,22 @@ func main() {
 func bad(format string, a ...any) int {
 	fmt.Fprintf(os.Stderr, "multimodel: "+format+"\n", a...)
 	return 2
+}
+
+func printVersion(args []string) int {
+	if len(args) > 0 {
+		return bad("version takes no arguments")
+	}
+	v := version
+	// go install of a tagged module records the tag here instead.
+	if info, ok := debug.ReadBuildInfo(); v == "" && ok {
+		v = strings.TrimPrefix(info.Main.Version, "v")
+	}
+	if v == "" || v == "(devel)" {
+		v = "dev"
+	}
+	fmt.Println("multimodel", v)
+	return 0
 }
 
 type multi []string
@@ -128,7 +150,10 @@ func resolveNewAgent(target string, cfg *config, accessFlag, modelFlag, effortFl
 	if !ok {
 		return nil, fmt.Sprintf("%q is not a harness (%s) or role in %s", target, strings.Join(harnesses, ", "), cfg.Path)
 	}
-	for _, o := range []struct{ to *string; from string }{{&r.Access, accessFlag}, {&r.Model, modelFlag}, {&r.Effort, effortFlag}} {
+	for _, o := range []struct {
+		to   *string
+		from string
+	}{{&r.Access, accessFlag}, {&r.Model, modelFlag}, {&r.Effort, effortFlag}} {
 		if o.from != "" {
 			*o.to = o.from
 		}

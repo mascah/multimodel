@@ -543,3 +543,12 @@ func TestPrune(t *testing.T) {
 	out, _, code = s.run("", "prune", "--all")
 	s.want("stopped agent is now pruned by --all", code == 0 && out == "busy1")
 }
+
+func TestVersion(t *testing.T) {
+	s := scene(t)
+	out, _, code := s.run("", "version")
+	s.want("version prints multimodel <version>", code == 0 && strings.HasPrefix(out, "multimodel ") && len(strings.Fields(out)) == 2)
+
+	_, _, code = s.run("", "version", "extra")
+	s.want("version rejects extra arguments", code == 2)
+}

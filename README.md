@@ -20,10 +20,18 @@ or hooks), Codex, `agy`, scripts, or your terminal.
 
 ## Install
 
-Go 1.26, and the harnesses you mean to use (`claude`, `codex`, `agy`) on `PATH`, signed in:
+Requires the harnesses you mean to use (`claude`, `codex`, `agy`) on `PATH`, signed in.
+
+From a GitHub release (macOS or Linux):
 
 ```sh
-go build -o ~/.local/bin/multimodel .
+curl -fsSL https://raw.githubusercontent.com/mascah/multimodel/main/install.sh | sh
+```
+
+Or build from source with Go 1.26 (and [`just`](https://github.com/casey/just)):
+
+```sh
+just install   # or: go build -o ~/.local/bin/multimodel .
 ```
 
 ## Quick Setup
@@ -125,6 +133,7 @@ multimodel read <name>                  print its latest answer
 multimodel status [--json] [<name>]     working, idle or none; with no name, every agent
 multimodel stop <name>                  end its running turn
 multimodel prune [--older-than 7d] [--all]  remove idle agents older than duration
+multimodel version                      print multimodel's version
 ```
 
 `--name` continues that agent's conversation, or makes it; without it a new
@@ -208,7 +217,14 @@ session, the latest turn and its process) and, for turn n, `n.prompt`, `n.out`,
 `n.err`, `n.schema` when one was given, and for Codex `n.last`. `tail -f n.out`
 follows a turn.
 
-## Tests
+## Development
+
+```sh
+just build                 # build bin/multimodel
+eval "$(just dev-path)"    # build and put bin/ first on PATH
+just check                 # gofmt, go vet, and go test
+just install               # install to ~/.local/bin/multimodel
+```
 
 `go test ./...` builds multimodel and drives it against stand-ins for the three
 harnesses that answer in each one's own shape. It starts no real agent.

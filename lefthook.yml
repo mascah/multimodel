@@ -1,0 +1,15 @@
+# Keep pre-commit fast and self-contained; run `just check` before committing
+# for the full test suite.
+pre-commit:
+  parallel: true
+  jobs:
+    - name: gofmt
+      glob: "*.go"
+      run: gofmt -w {staged_files}
+      stage_fixed: true
+    - name: vet
+      glob: "*.go"
+      run: go vet ./...
+    - name: mod-tidy
+      glob: "{*.go,go.mod,go.sum}"
+      run: go mod tidy -diff
